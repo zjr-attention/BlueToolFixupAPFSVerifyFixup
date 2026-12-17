@@ -1,0 +1,6 @@
+Build/
+DerivedData/
+Dependencies/Lilu/
+Dependencies/MacKernelSDK/
+*.xcuserstate
+xcuserdata/

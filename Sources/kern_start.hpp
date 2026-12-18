@@ -12,7 +12,7 @@
 #include "../APFSVerifyRuntime.hpp"
 #include "../APFSVerifyKCSymbol.hpp"
 #include "../APFSVerifyHookPolicy.hpp"
-#include "../APFSVerifySequoiaABI.hpp"
+#include "../APFSVerifyArgs.hpp"
 
 #define MODULE_SHORT "APFSVFY"
 

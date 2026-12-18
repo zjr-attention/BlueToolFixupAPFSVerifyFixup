@@ -1,12 +1,10 @@
 // Conservative Lilu routing decision model. This does not probe by installing a route.
 #pragma once
 #include <stdint.h>
-#include <string.h>
 
 namespace APFSVerify {
 
 enum class ExistingRoute : uint8_t { None, Short, Medium, Long, Unknown };
-enum class SupportedEntry : uint8_t { CSValidatePage24H241, APFSVerify24H241 };
 enum class SymbolAvailability : uint8_t { EarlyAddressOnly, SymbolsRetained };
 enum class RouteDecision : uint8_t {
     RouteByEarlyAddress,
@@ -41,10 +39,7 @@ inline RouteDecision decideApfsVerifyRoute(ExistingRoute existing,
     return RouteDecision::WaitForAPFSLoad;
 }
 
-// Lilu's x86_64 entry signatures used by its route chain recognizer. The
-// original-entry signatures below are taken from the supplied macOS 15.8.3
-// (24H241) BootKernelExtensions.kc. A clean function is None only when its
-// complete supported-build signature matches; unknown/foreign detours fail closed.
+// Lilu's x86_64 entry signatures used by its route chain recognizer.
 inline ExistingRoute classifyLiluRoute(const uint8_t *prologue, uint32_t size) {
     if (!prologue || size < 6) return ExistingRoute::Unknown;
     if (prologue[0] == 0xe9) return ExistingRoute::Short;
@@ -57,30 +52,14 @@ inline ExistingRoute classifyLiluRoute(const uint8_t *prologue, uint32_t size) {
     return ExistingRoute::Unknown;
 }
 
-inline bool matchesSupportedOriginalEntry(const uint8_t *prologue, uint32_t size,
-                                          SupportedEntry entry) {
-    static constexpr uint8_t csValidatePage[] {
-        0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
-        0x53, 0x48, 0x83, 0xEC, 0x18
-    };
-    static constexpr uint8_t apfsVnopVerify[] {
-        0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
-        0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x68
-    };
-    const uint8_t *expected = nullptr;
-    size_t expectedSize = 0;
-    switch (entry) {
-        case SupportedEntry::CSValidatePage24H241:
-            expected = csValidatePage;
-            expectedSize = sizeof(csValidatePage);
-            break;
-        case SupportedEntry::APFSVerify24H241:
-            expected = apfsVnopVerify;
-            expectedSize = sizeof(apfsVnopVerify);
-            break;
-    }
-    return prologue && size >= expectedSize &&
-           memcmp(prologue, expected, expectedSize) == 0;
+// Supported Sonoma→Tahoe x86_64 kernel functions use the standard frame-pointer
+// prologue (push rbp; mov rbp, rsp). Do not pin the following push/sub
+// instructions: their register selection and frame size vary across builds.
+// Lilu still decodes complete instructions at runtime before creating a
+// trampoline and fails the route safely if it cannot disassemble the entry.
+inline bool isCanonicalCleanPrologue(const uint8_t *prologue, uint32_t size) {
+    return prologue && size >= 5 && prologue[0] == 0x55 &&
+           prologue[1] == 0x48 && prologue[2] == 0x89 && prologue[3] == 0xe5;
 }
 
 // Verify that a complete prologue can be read without crossing the loaded
@@ -92,12 +71,11 @@ inline bool containsImageRange(uint64_t imageBase, uint64_t imageSize,
     return address - imageBase <= imageSize - length;
 }
 
-inline ExistingRoute classifySupportedEntry(const uint8_t *prologue, uint32_t size,
-                                             SupportedEntry entry) {
+inline ExistingRoute classifySupportedEntry(const uint8_t *prologue, uint32_t size) {
     const ExistingRoute route = classifyLiluRoute(prologue, size);
     if (route != ExistingRoute::Unknown)
         return route;
-    return matchesSupportedOriginalEntry(prologue, size, entry)
+    return isCanonicalCleanPrologue(prologue, size)
         ? ExistingRoute::None : ExistingRoute::Unknown;
 }
 

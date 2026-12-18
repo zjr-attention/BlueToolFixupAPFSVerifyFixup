@@ -5,7 +5,8 @@ import sys
 with open(sys.argv[1], "rb") as stream:
     plist = plistlib.load(stream)
 
-personality = plist["IOKitPersonalities"]["com.bluetoolfixup.apfsverifyfixup"]
+bundle_id = "com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup"
+personality = plist["IOKitPersonalities"][bundle_id]
 assert personality["IOProviderClass"] == "IOResources"
 assert personality["IOResourceMatch"] == "IOKit"
 assert personality["IOMatchCategory"] == "$(PRODUCT_NAME)"
@@ -13,13 +14,35 @@ assert "IOClassCategory" not in personality
 assert plist["OSBundleRequired"] == "Root"
 assert plist["CFBundleIdentifier"] == "$(PRODUCT_BUNDLE_IDENTIFIER)"
 assert plist["OSBundleLibraries"]["as.vit9696.Lilu"] == "1.7.3"
+assert "com.bluetoolfixup.apfsverifyfixup" not in plist["IOKitPersonalities"]
 
-# 版本兼容声明必须与 BlueToolFixup 2.7.2 保持一致:
-# ADDPR(config) 的 minKernel/maxKernel 为 Monterey(21)→Tahoe(25)。
-# 此处静态校验 Sources/kern_start.cpp 的声明未被改回单版本。
+# 声明范围为 Sonoma(23)→Tahoe(25)。
 with open(sys.argv[2], "r", encoding="utf-8") as source:
     text = source.read()
-assert "KernelVersion::Monterey," in text, "minKernel must stay KernelVersion::Monterey (BlueToolFixup parity)"
-assert "KernelVersion::Tahoe," in text, "maxKernel must stay KernelVersion::Tahoe (BlueToolFixup parity)"
+assert "KernelVersion::Sonoma," in text, "minKernel must remain KernelVersion::Sonoma"
+assert "KernelVersion::Tahoe," in text, "maxKernel must remain KernelVersion::Tahoe"
+assert "KernelVersion::Monterey," not in text, "unsupported Monterey declaration leaked back in"
 assert "-apfsverifybeta" in text, "beta boot-arg parity with BlueToolFixup -btlfxbeta is required"
+
+# 大版本支持:入口分类不再依赖具体构建号或逐构建 prologue 表。
+assert "classifySupportedEntry(" in text, "kern_start.cpp must use the runtime entry classifier"
+assert "readKernelBuildNumber" not in text, "build-number gating must not restrict supported point releases"
+
+with open(sys.argv[2].rsplit("/", 1)[0] + "/../APFSVerifyCompat.hpp", "r", encoding="utf-8") as stream:
+    compat = stream.read()
+assert "APFSVerifyBuildTable.hpp" not in compat, "compat must not depend on a per-build table"
+assert "isVerifiedSequoiaBuild" not in compat, "compat must not gate on a per-build allow-list"
+assert "apfsVerifyAllowedOnKernel(uint32_t major)" in compat, "APFS hook must be gated by kernel major"
+assert "CompatSonoma = 23" in compat and "CompatTahoe = 25" in compat, "compat must cover Sonoma→Tahoe"
+assert "patchedAPFSVerifyBase" in text and "patchedAPFSVerifyTahoe" in text, "kern_start must dispatch 72/80-byte ABI"
+
+with open(sys.argv[3], "r", encoding="utf-8") as stream:
+    kmod = stream.read()
+assert f"KMOD_EXPLICIT_DECL({bundle_id}," in kmod, "kmod_info name must match CFBundleIdentifier"
+assert "com.bluetoolfixup.apfsverifyfixup" not in kmod, "stale bundle identifier in kmod_info"
+
+with open(sys.argv[4], "r", encoding="utf-8") as stream:
+    project = stream.read()
+assert project.count(f"PRODUCT_BUNDLE_IDENTIFIER = {bundle_id};") == 2
+assert "PRODUCT_BUNDLE_IDENTIFIER = com.bluetoolfixup.apfsverifyfixup;" not in project
 print("BlueToolFixupAPFSVerifyFixup KEXT metadata: all tests passed")

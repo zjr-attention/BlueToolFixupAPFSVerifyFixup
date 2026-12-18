@@ -13,8 +13,7 @@ enum class HookStatus : uint32_t {
     UnsafeExistingHook = 4,
     UnsupportedShortJump = 5,
     InstallFailed = 6,
-    // 当前内核不在 APFS hook 的支持矩阵内(例如 Monterey→Sonoma,
-    // 或 Sequoia 上尚未收录入口签名的构建)。插件本身仍可加载。
+    // 当前内核不在 Sonoma→Tahoe 支持范围内(仅在 beta 强制加载时可能出现)。
     UnsupportedKernel = 7
 };
 

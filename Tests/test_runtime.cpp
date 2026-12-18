@@ -237,12 +237,12 @@ static void testIdentityRaceDuringVerifyCopyAllocation() {
     assert(context.lockDepth == 0 && context.lockCalls == context.unlockCalls);
 }
 
-// 按内核版本分发的 flags 白名单(参照 BTLEAdvFixup 的按版本分发方式):
-// Sequoia (Darwin 24) 及更新放行 mapped-data 的 6;更早内核只放行 0/2。
+// Sonoma→Tahoe 都放行 mapped-data 的 flags 6;CONTEXT_ALLOC、单独
+// CONTEXT_FREE、Tahoe PRECOMPUTED(8/10)及其他组合必须透传。
 static void testKernelVersionFlagPolicy() {
     assert(supportsFileDataVerificationFlagsForKernel(0, 23));
     assert(supportsFileDataVerificationFlagsForKernel(kVnodeVerifyWithContext, 23));
-    assert(!supportsFileDataVerificationFlagsForKernel(
+    assert(supportsFileDataVerificationFlagsForKernel(
         kVnodeVerifyWithContext | kVnodeVerifyContextFree, 23));
     assert(!supportsFileDataVerificationFlagsForKernel(kVnodeVerifyContextAlloc, 23));
     assert(!supportsFileDataVerificationFlagsForKernel(4, 23));
@@ -256,11 +256,13 @@ static void testKernelVersionFlagPolicy() {
     assert(!supportsFileDataVerificationFlagsForKernel(4, 24));
     assert(!supportsFileDataVerificationFlagsForKernel(10, 24));
 
-    // Tahoe (Darwin 25) 与 Sequoia 使用同一白名单(布局另行按版本分发)。
+    // Tahoe (Darwin 25) 与 Sonoma/Sequoia 使用同一文件数据白名单。
     assert(supportsFileDataVerificationFlagsForKernel(
         kVnodeVerifyWithContext | kVnodeVerifyContextFree, 25));
+    assert(!supportsFileDataVerificationFlagsForKernel(8, 25));
+    assert(!supportsFileDataVerificationFlagsForKernel(10, 25));
 
-    // Sonoma 内核上 flags 6 必须透传:即使页面记录匹配,也不做私有副本。
+    // PRECOMPUTED 即使页面记录匹配也必须透传:其缓冲区不是原始文件数据。
     TestPageTable pool;
     State state{};
     state.targets[0].pages = pool.pages;
@@ -279,11 +281,11 @@ static void testKernelVersionFlagPolicy() {
     args.foffset = 0xA000;
     args.buf = patched;
     args.bufsize = sizeof patched;
-    args.flags = kVnodeVerifyWithContext | kVnodeVerifyContextFree;
+    args.flags = 8;
     bool usedOriginal = false;
     const unsigned allocationsBefore = context.allocationCalls;
     const int result = runApfsVerify(state, ops, 0x300, 5, &args, &diag,
-        supportsFileDataVerificationFlagsForKernel(args.flags, 23),
+        supportsFileDataVerificationFlagsForKernel(args.flags, 25),
         [&](VerifyArgs *seen) { usedOriginal = seen == &args; return 3; });
     assert(result == 3 && usedOriginal);
     assert(context.allocationCalls == allocationsBefore);

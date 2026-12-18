@@ -12,10 +12,9 @@ namespace APFSVerify {
 constexpr size_t kMaxVerifyBufferSize = 1u << 20; // 1 MiB
 
 // XNU vnode_verify_flags_t values. Only file-data buffers may be rewritten:
-// DEFAULT (0) and WITH_CONTEXT (2) on every supported kernel; the Sequoia XNU
-// mapped-data fallback additionally uses WITH_CONTEXT|CONTEXT_FREE (6).
-// CONTEXT_ALLOC (1), standalone CONTEXT_FREE (4), and unknown bits/combinations
-// are passed through unchanged.
+// DEFAULT (0), WITH_CONTEXT (2), and the Sonoma→Tahoe mapped-data fallback
+// WITH_CONTEXT|CONTEXT_FREE (6). CONTEXT_ALLOC (1), standalone CONTEXT_FREE (4),
+// Tahoe PRECOMPUTED (8/10), and unknown combinations pass through unchanged.
 constexpr int32_t kVnodeVerifyContextAlloc = 1;
 constexpr int32_t kVnodeVerifyWithContext = 2;
 constexpr int32_t kVnodeVerifyContextFree = 4;
@@ -27,12 +26,11 @@ inline bool supportsFileDataVerificationFlags(int32_t flags) {
            flags == (kVnodeVerifyWithContext | kVnodeVerifyContextFree);
 }
 
-// 按内核版本分支的 flags 白名单(参照 BTLEAdvFixup 按版本分发的方式)。
-// flags 6 (WITH_CONTEXT|CONTEXT_FREE) 来自 Sequoia XNU vfs_cluster.c 的
-// mapped-data 回退路径;Sonoma/Tahoe 未做对应的 XNU 行验证,只放行
-// 0 与 2,其余组合透传给原始 verifier(fail-open,不保证修复成功)。
+// flags 6 (WITH_CONTEXT|CONTEXT_FREE) 来自 Sonoma、Sequoia、Tahoe 的
+// XNU vfs_cluster.c mapped-data 回退路径。Tahoe 新增的 PRECOMPUTED(8) 缓冲区
+// 保存的是预计算校验数据而非原始代码，因此保持透传。
 inline bool supportsFileDataVerificationFlagsForKernel(int32_t flags, uint32_t kernelMajor) {
-    if (kernelMajor >= 24) // Sequoia (Darwin 24) 及更新
+    if (kernelMajor >= 23 && kernelMajor <= 25) // Sonoma→Tahoe
         return supportsFileDataVerificationFlags(flags);
     return flags == 0 || flags == kVnodeVerifyWithContext;
 }
@@ -95,9 +93,9 @@ inline PageCaptureResult runPageValidation(TargetState &target, const RuntimeOps
 // the untouched arguments and decides the result.
 //
 // The file-data flags allow-list is selected by the running kernel's XNU line
-// (see supportsFileDataVerificationFlagsForKernel): Sequoia+ accepts the
-// mapped-data 6 path, older kernels only 0/2. VerifyArgs is a template so the
-// per-version argument layouts in APFSVerifyArgs.hpp share this orchestration.
+// (see supportsFileDataVerificationFlagsForKernel): Sonoma→Tahoe accept the
+// mapped-data 6 path, while Tahoe PRECOMPUTED 8/10 pass through. VerifyArgs is a
+// template so the per-version argument layouts share this orchestration.
 template <typename VerifyArgs, typename OriginalVerifier>
 inline int runApfsVerify(State &state, const RuntimeOps &ops,
                          uintptr_t vnodeToken, uint32_t vnodeGeneration,

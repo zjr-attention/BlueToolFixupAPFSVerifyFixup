@@ -1,0 +1,108 @@
+name: Build and Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: Dependencies
+          key: deps-${{ runner.os }}-lilu-05001c3997eb2d7f342ebf006068702732710e37-sdk-3f750085caa17ec3a7880f11c11bf4f48cd6a164
+
+      - name: Build and test
+        env:
+          BUILD_LOG: ${{ runner.temp }}/BlueToolFixupAPFSVerifyFixup-build.log
+        run: ./Scripts/build.sh
+
+      - name: Verify bundle metadata and signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          kext=Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext
+          test -d "$kext"
+          codesign --verify --deep --strict --verbose=2 "$kext"
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$kext/Contents/Info.plist")
+          test "$bundle_id" = "com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup"
+          /usr/libexec/PlistBuddy \
+            -c "Print :IOKitPersonalities:$bundle_id:IOClass" \
+            "$kext/Contents/Info.plist" >/dev/null
+          file "$kext/Contents/MacOS/BlueToolFixupAPFSVerifyFixup" | grep -F 'x86_64'
+
+      - name: Package release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/.*MARKETING_VERSION = ([^;]+);.*/\1/p' \
+            BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj | head -1)
+          test -n "$version"
+          tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          zip="BlueToolFixupAPFSVerifyFixup-${version}-build.${GITHUB_RUN_NUMBER}.zip"
+          mkdir -p dist
+          ditto -c -k --keepParent \
+            Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext "dist/$zip"
+          (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
+          {
+            echo "VERSION=$version"
+            echo "TAG=$tag"
+            echo "ZIP=$zip"
+            echo "RELEASE_TITLE=BlueToolFixupAPFSVerifyFixup v${version} build ${GITHUB_RUN_NUMBER}"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlueToolFixupAPFSVerifyFixup-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          Automated x86_64 build from commit \`${GITHUB_SHA}\`.
+
+          - Supported systems: macOS 14 Sonoma through macOS 26 Tahoe (Darwin 23–25), 4 KiB pages
+          - Bundle Identifier: \`com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup\`
+          - Signature: ad-hoc signed by \`Scripts/build.sh\`
+          - Assets: ZIP archive and SHA-256 checksum
+
+          > Research prototype. Test with a recoverable OpenCore EFI before production use.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/$ZIP" "dist/$ZIP.sha256" --clobber
+            gh release edit "$TAG" \
+              --title "$RELEASE_TITLE" \
+              --notes-file release-notes.md \
+              --prerelease
+          else
+            gh release create "$TAG" "dist/$ZIP" "dist/$ZIP.sha256" \
+              --title "$RELEASE_TITLE" \
+              --notes-file release-notes.md \
+              --target "$GITHUB_SHA" \
+              --prerelease
+          fi

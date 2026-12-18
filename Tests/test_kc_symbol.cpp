@@ -1,5 +1,6 @@
 #include "../APFSVerifyKCSymbol.hpp"
 #include "../APFSVerifyHookPolicy.hpp"
+#include "../APFSVerifyCompat.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -85,7 +86,8 @@ static void testRoutePolicy() {
     assert(!containsImageRange(0x1000, 16, 0x1000, 17));
     assert(!containsImageRange(0, 0x2000, 0x1000, 17));
 
-    // Exact clean-entry signatures extracted from macOS 15.8.3 (24H241) KC.
+    // Clean Sequoia entries begin with the standard frame-pointer setup. The
+    // following register saves and stack allocation may vary across builds.
     const std::uint8_t csOriginal[17] = {
         0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x48,0x83,0xec,0x18,
         0x4c,0x89,0xcb,0x4d
@@ -94,18 +96,29 @@ static void testRoutePolicy() {
         0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,
         0x53,0x48,0x83,0xec,0x68
     };
-    assert(classifySupportedEntry(csOriginal, sizeof(csOriginal),
-        SupportedEntry::CSValidatePage24H241) == ExistingRoute::None);
-    assert(classifySupportedEntry(apfsOriginal, sizeof(apfsOriginal),
-        SupportedEntry::APFSVerify24H241) == ExistingRoute::None);
-    assert(classifySupportedEntry(csOriginal, sizeof(csOriginal),
-        SupportedEntry::APFSVerify24H241) == ExistingRoute::Unknown);
-    std::uint8_t foreignOriginal[17];
-    std::memcpy(foreignOriginal, csOriginal, sizeof(foreignOriginal));
-    foreignOriginal[12] ^= 1;
-    assert(classifySupportedEntry(foreignOriginal, sizeof(foreignOriginal),
-        SupportedEntry::CSValidatePage24H241) == ExistingRoute::Unknown);
-    assert(classifySupportedEntry(shortJump, sizeof(shortJump),
-        SupportedEntry::CSValidatePage24H241) == ExistingRoute::Short);
+    const std::uint8_t otherPointRelease[17] = {
+        0x55,0x48,0x89,0xe5,0x41,0x55,0x41,0x56,0x53,0x48,0x83,0xec,0x30,
+        0x48,0x8b,0x45,0x10
+    };
+    assert(classifySupportedEntry(csOriginal, sizeof(csOriginal)) == ExistingRoute::None);
+    assert(classifySupportedEntry(apfsOriginal, sizeof(apfsOriginal)) == ExistingRoute::None);
+    assert(classifySupportedEntry(otherPointRelease, sizeof(otherPointRelease)) == ExistingRoute::None);
+    assert(classifySupportedEntry(shortJump, sizeof(shortJump)) == ExistingRoute::Short);
+    assert(classifySupportedEntry(longJump, sizeof(longJump)) == ExistingRoute::Long);
+    assert(classifySupportedEntry(slottedJump, sizeof(slottedJump)) == ExistingRoute::Medium);
+    assert(classifySupportedEntry(foreignJump, sizeof(foreignJump)) == ExistingRoute::Unknown);
+    assert(classifySupportedEntry(nullptr, 17) == ExistingRoute::Unknown);
+
+    // Sonoma→Tahoe are supported as major releases; adjacent Darwin majors stay closed.
+    assert(apfsVerifyAllowedOnKernel(23));
+    assert(apfsVerifyAllowedOnKernel(24));
+    assert(apfsVerifyAllowedOnKernel(25));
+    assert(!apfsVerifyAllowedOnKernel(22));
+    assert(!apfsVerifyAllowedOnKernel(26));
+    assert(withinSupportedKernelRange(23));
+    assert(withinSupportedKernelRange(24));
+    assert(withinSupportedKernelRange(25));
+    assert(!withinSupportedKernelRange(22));
+    assert(!withinSupportedKernelRange(26));
 }
 int main(){ testResolver(); testRoutePolicy(); std::puts("APFSVerifyKCSymbol: all tests passed"); }

@@ -1,6 +1,6 @@
 Build/
 DerivedData/
-Dependencies/Lilu/
-Dependencies/MacKernelSDK/
+Dependencies/
 *.xcuserstate
 xcuserdata/
+__pycache__/

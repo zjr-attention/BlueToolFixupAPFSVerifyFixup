@@ -41,9 +41,9 @@ kern_return_t BlueToolFixupAPFSVerifyFixup_kern_stop(kmod_info_t *ki, void *data
 }
 
 // 内核通过 kmod_info 识别并启动本 kext。name 与 Info.plist 的
-// CFBundleIdentifier(com.bluetoolfixup.apfsverifyfixup)保持一致。
+// CFBundleIdentifier(com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup)保持一致。
 __attribute__((visibility("default")))
-KMOD_EXPLICIT_DECL(com.bluetoolfixup.apfsverifyfixup, "1.0.0", _start, _stop)
+KMOD_EXPLICIT_DECL(com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup, "1.0.0", _start, _stop)
 
 // libkmod.a 的 __start / __stop 桩通过 _realmain / _antimain 跳转到真实入口。
 // 二者必须非 0,否则桩函数直接返回,内核永远不会初始化本插件。

@@ -1,24 +1,20 @@
 // BlueToolFixupAPFSVerifyFixup: 按内核版本分支的 vnop_verify 参数结构。
 //
-// 兼容方式参照 BTLEAdvFixup(其页面 hook 沿袭 BlueToolFixup):
-// 用编译期宏选择与目标 XNU 行匹配的 VerifyArgs 布局,而不是钉死
-// 单一构建。各布局的共同前缀(desc/vp/foffset/buf/bufsize/
-// verifyBlockSize/verifyContext/flags)在 Sonoma→Sequoia 间不变;
-// macOS 26 (Tahoe, Darwin 25) 在尾部追加了 verifyKind 字段。
+// 运行期按 Darwin 主版本选择与目标 XNU 行匹配的 VerifyArgs 布局。
+// 各布局的共同前缀(desc/vp/foffset/buf/bufsize/verifyBlockSize/
+// verifyContext/flags)在 Sonoma→Tahoe 间保持不变;macOS 26 (Tahoe)
+// 在尾部追加 verifyKind 字段。
 //
-// 注意:Sequoia 布局(72 字节)已对 24H241 Boot KC 做过二进制验证;
-// Sonoma 布局基于同代 XNU 头文件推断,Tahoe 布局基于上游
-// BTLEAdvFixup 的对应定义,均未经目标二进制独立验证,上线前
-// 须按 README "Version compatibility" 的流程在目标构建上复核。
+// 72 字节基布局已对照 Sonoma 14.6.1 (23G93) 与 Sequoia 15.8.3 (24H241)
+// Boot KC 验证;80 字节 Tahoe 布局已对照 26.6.2 (25G83) Boot KC 验证。
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 namespace APFSVerify {
 
-// Sonoma (Darwin 23) 及之前 / Sequoia (Darwin 24):9 字段、72 字节。
-// Sequoia 布局的每个字段偏移都已对 24H241 BootKernelExtensions.kc
-// 独立验证(见 APFSVerifySequoiaABI.hpp)。
+// Sonoma (Darwin 23) / Sequoia (Darwin 24):9 字段、72 字节。
+// 每个字段偏移已对 Sonoma 与 Sequoia Boot KC 独立验证。
 struct VerifyArgsBase {
     void *desc;              // struct vnodeop_desc *
     void *vp;
@@ -45,8 +41,8 @@ static_assert(offsetof(VerifyArgsBase, flags) == 56);
 static_assert(offsetof(VerifyArgsBase, context) == 64);
 
 // Tahoe (Darwin 25, macOS 26):在 Sequoia 布局尾部追加 verifyKind。
-// 布局参照上游 BTLEAdvFixup 的 VerifyArgs 定义;未经目标二进制
-// 独立验证,启用前须在目标构建上复核(见文件头注释)。
+// macOS 26 SDK 与 26.6.2 (25G83) Boot KC 均确认该字段位于 offset 0x48;
+// _VNOP_VERIFY 构造 0x50 字节参数记录,_apfs_vnop_verify 从 [rdi+0x48] 读取它。
 struct VerifyArgsTahoe {
     void *desc;
     void *vp;
@@ -63,10 +59,14 @@ struct VerifyArgsTahoe {
 static_assert(sizeof(VerifyArgsTahoe) == 80, "Unexpected Tahoe apfs_vnop_verify argument layout");
 static_assert(offsetof(VerifyArgsTahoe, verifyKind) == 72);
 
-// 当前工程为单架构(x86_64)单目标构建,默认使用 Sequoia 布局;
-// 未来若按 BTLEAdvFixup 的方式做按版本分发的多目标构建,可在此
-// 或调用点按内核版本选择类型。runApfsVerify 为模板,两种布局
-// 共享同一套编排逻辑。
-using KernelVerifyArgs = VerifyArgsBase;
+enum class VerifyArgsKind : uint8_t {
+    Base72,
+    Tahoe80
+};
+
+// 运行期按 Darwin 主版本选择 vnop_verify 参数 ABI。
+inline VerifyArgsKind verifyArgsKindForKernel(uint32_t kernelMajor) {
+    return kernelMajor == 25 ? VerifyArgsKind::Tahoe80 : VerifyArgsKind::Base72;
+}
 
 } // namespace APFSVerify

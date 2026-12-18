@@ -14,28 +14,6 @@ using namespace APFSVerify;
 
 namespace {
 
-// XNU 全局构建字符串(例如 "24H241"),由内核链接器脚本提供。
-// 不能直接 #include <libkern/version.h>:该头在 extern "C" 内声明
-// version_major/version_minor,会与 Lilu kern_util.hpp 中已在 C++
-// linkage 下声明的同名符号冲突(language linkage mismatch)。
-// 这里只声明本文件需要的 osversion,与内核导出符号一致。
-extern "C" const char osversion[];
-
-// 读取内核构建号(osversion[] 尾部数字,例如 "24H241" → 241),
-// 用于 APFS hook 的构建白名单校验。与 Lilu 的 getKernelVersion()
-// 一样基于编译期内核常量,不经过 sysctl,因此无运行时失败路径;
-// 解析失败返回 0,调用方按 fail-closed 处理(0 不在白名单内)。
-static uint32_t readKernelBuildNumber() {
-    // 形如 "24H241":找到 'H' 后解析其后的构建号。
-    const char *h = strchr(osversion, 'H');
-    if (!h || h[1] == '\0')
-        return 0;
-    uint32_t build = 0;
-    for (const char *p = h + 1; *p >= '0' && *p <= '9'; ++p)
-        build = build * 10 + static_cast<uint32_t>(*p - '0');
-    return build;
-}
-
 static IOLock *gStateLock {};
 static State gState {};
 static uint8_t *gPageScratch {};
@@ -214,24 +192,57 @@ static void patchedCSValidatePage(vnode_t vp, memory_object_t pager,
     requestPublish();
 }
 
-static int patchedAPFSVerify(SequoiaVerifyArgs *args) {
-    if (!gOriginalAPFSVerify)
+template <typename Args>
+static int patchedAPFSVerifyImpl(Args *args, int (*original)(Args *)) {
+    if (!original)
         return EINVAL;
     const uintptr_t token = args && args->vp ? reinterpret_cast<uintptr_t>(args->vp) : 0;
     const uint32_t generation = args && args->vp ? vnode_vid(static_cast<vnode_t>(args->vp)) : 0;
     const RuntimeOps ops = runtimeOps();
-    // 按运行内核的 XNU 行选择文件数据 flags 白名单(参照 BTLEAdvFixup
-    // 的按版本分发方式):Sequoia 及更新放行 mapped-data 的 6;
-    // 更早内核只放行 0/2,其余组合透传给原始 verifier。
+    // Sonoma→Tahoe 的 mapped-data 回退都使用 flags 6;Tahoe 新增的
+    // PRECOMPUTED(8/10)保存预计算校验数据,继续透传。
     const bool flagsSupported = supportsFileDataVerificationFlagsForKernel(
         args ? args->flags : -1, static_cast<uint32_t>(getKernelVersion()));
     const int result = runApfsVerify(gState, ops, token, generation, args,
         &gDiagnostics, flagsSupported,
-        [&](SequoiaVerifyArgs *verifyArgs) {
-            return FunctionCast(patchedAPFSVerify, gOriginalAPFSVerify)(verifyArgs);
+        [&](Args *verifyArgs) {
+            return original(verifyArgs);
         });
     requestPublish();
     return result;
+}
+
+static int patchedAPFSVerifyBase(VerifyArgsBase *args) {
+    return patchedAPFSVerifyImpl(args,
+        FunctionCast(patchedAPFSVerifyBase, gOriginalAPFSVerify));
+}
+
+static int patchedAPFSVerifyTahoe(VerifyArgsTahoe *args) {
+    return patchedAPFSVerifyImpl(args,
+        FunctionCast(patchedAPFSVerifyTahoe, gOriginalAPFSVerify));
+}
+
+static mach_vm_address_t apfsVerifyHookAddress(uint32_t kernelMajor) {
+    return verifyArgsKindForKernel(kernelMajor) == VerifyArgsKind::Tahoe80
+        ? reinterpret_cast<mach_vm_address_t>(&patchedAPFSVerifyTahoe)
+        : reinterpret_cast<mach_vm_address_t>(&patchedAPFSVerifyBase);
+}
+
+static bool routeAPFSVerify(KernelPatcher &patcher, size_t index,
+                            const char *symbol, mach_vm_address_t from,
+                            mach_vm_address_t address, size_t size,
+                            uint32_t kernelMajor) {
+    KernelPatcher::RouteRequest request(
+        symbol, apfsVerifyHookAddress(kernelMajor), gOriginalAPFSVerify);
+    if (!symbol)
+        request.from = from;
+    patcher.clearError();
+    const bool installed = patcher.routeMultipleLong(index, &request, 1, address, size);
+    if (!installed) {
+        gOriginalAPFSVerify = 0;
+        patcher.clearError();
+    }
+    return installed;
 }
 
 static const uint8_t *readRunningKC(void *, uint64_t address, uint64_t) {
@@ -274,8 +285,7 @@ static void patcherLoaded(void *, KernelPatcher &patcher) {
     }
 
     const ExistingRoute route = classifySupportedEntry(
-        reinterpret_cast<const uint8_t *>(csAddress), 17,
-        SupportedEntry::CSValidatePage24H241);
+        reinterpret_cast<const uint8_t *>(csAddress), 17);
     if (!isRouteChainable(route)) {
         const HookStatus status = route == ExistingRoute::Short
             ? HookStatus::UnsupportedShortJump : HookStatus::UnsafeExistingHook;
@@ -313,17 +323,14 @@ static void installAPFSVerifyHook(KernelPatcher &patcher, size_t index,
         index != gAPFSInfo.loadIndex || !loadFlagAtomic(gCodeSignHookInstalled))
         return;
 
-    // 版本兼容策略(参照 BlueToolFixup):插件声明范围已放宽到
-    // Monterey→Tahoe,但 APFS hook 依赖 Darwin 24 校验过的
-    // SequoiaVerifyArgs 布局与已收录的入口签名。非白名单构建上
-    // 显式禁用 APFS hook 并发布 UnsupportedKernel,页面跟踪仍然可用。
+    // 声明范围为 Sonoma→Tahoe。Sonoma/Sequoia 使用 72 字节基布局,
+    // Tahoe 使用追加 verifyKind 的 80 字节布局;入口序言由运行时分类器识别。
     const uint32_t kernelMajor = static_cast<uint32_t>(getKernelVersion());
-    const uint32_t kernelBuild = readKernelBuildNumber();
-    if (!apfsVerifyAllowedOnKernel(kernelMajor, kernelBuild)) {
+    if (!apfsVerifyAllowedOnKernel(kernelMajor)) {
         setHookStatus(gDiagnostics.apfsVerifyHook, HookStatus::UnsupportedKernel);
         SYSLOG(MODULE_SHORT,
-            "APFS verify hook unsupported on kernel %u build %u; page tracking only",
-            kernelMajor, kernelBuild);
+            "APFS verify hook unsupported on kernel %u; page tracking only",
+            kernelMajor);
         requestPublish();
         return;
     }
@@ -352,34 +359,20 @@ static void installAPFSVerifyHook(KernelPatcher &patcher, size_t index,
     bool installed = false;
     if (byName) {
         const ExistingRoute route = classifySupportedEntry(
-            reinterpret_cast<const uint8_t *>(byName), 17,
-            SupportedEntry::APFSVerify24H241);
+            reinterpret_cast<const uint8_t *>(byName), 17);
         if (isRouteChainable(route)) {
-            KernelPatcher::RouteRequest request("_apfs_vnop_verify", patchedAPFSVerify, gOriginalAPFSVerify);
-            patcher.clearError();
-            installed = patcher.routeMultipleLong(index, &request, 1, address, size);
-            if (!installed) {
-                gOriginalAPFSVerify = 0;
-                patcher.clearError();
-            }
+            installed = routeAPFSVerify(patcher, index, "_apfs_vnop_verify", 0,
+                                        address, size, kernelMajor);
         }
     } else if (early) {
         const ExistingRoute route = classifySupportedEntry(
-            reinterpret_cast<const uint8_t *>(early), 17,
-            SupportedEntry::APFSVerify24H241);
+            reinterpret_cast<const uint8_t *>(early), 17);
         if (isRouteChainable(route)) {
             // RouteRequest with a null symbol preserves the pre-resolved address.
             // routeMultipleLong supplies the APFS MachInfo to Lilu's chain logic,
             // including its address-slot handling for an existing medium route.
-            KernelPatcher::RouteRequest request(
-                nullptr, patchedAPFSVerify, gOriginalAPFSVerify);
-            request.from = early;
-            patcher.clearError();
-            installed = patcher.routeMultipleLong(index, &request, 1, address, size);
-            if (!installed) {
-                gOriginalAPFSVerify = 0;
-                patcher.clearError();
-            }
+            installed = routeAPFSVerify(patcher, index, nullptr, early,
+                                        address, size, kernelMajor);
         }
     }
 
@@ -387,10 +380,10 @@ static void installAPFSVerifyHook(KernelPatcher &patcher, size_t index,
         setHookStatus(gDiagnostics.apfsVerifyHook, HookStatus::Installed);
     else if (!byName && !early)
         setHookStatus(gDiagnostics.apfsVerifyHook, HookStatus::SymbolNotFound);
-    else if ((byName && classifySupportedEntry(reinterpret_cast<const uint8_t *>(byName), 17,
-                                                   SupportedEntry::APFSVerify24H241) == ExistingRoute::Short) ||
-             (early && classifySupportedEntry(reinterpret_cast<const uint8_t *>(early), 17,
-                                                   SupportedEntry::APFSVerify24H241) == ExistingRoute::Short))
+    else if ((byName && classifySupportedEntry(
+                           reinterpret_cast<const uint8_t *>(byName), 17) == ExistingRoute::Short) ||
+             (early && classifySupportedEntry(
+                           reinterpret_cast<const uint8_t *>(early), 17) == ExistingRoute::Short))
         setHookStatus(gDiagnostics.apfsVerifyHook, HookStatus::UnsupportedShortJump);
     else
         setHookStatus(gDiagnostics.apfsVerifyHook, HookStatus::UnsafeExistingHook);
@@ -476,11 +469,10 @@ PluginConfiguration ADDPR(config) {
     LiluAPI::AllowNormal | LiluAPI::AllowInstallerRecovery | LiluAPI::AllowSafeMode,
     bootargOff, arrsize(bootargOff),
     nullptr, 0,
-    // 声明范围与 BlueToolFixup 2.7.2 一致:Monterey → Tahoe。
-    // 范围外的系统仍由 Lilu shouldLoad() 拦截;beta 系统可用
-    // -apfsverifybeta 或 -lilubetaall 强制启用。
+    // Sonoma→Tahoe 连续声明。范围外系统由 Lilu shouldLoad() 拦截;
+    // -apfsverifybeta 只越过这一层,不会绕过 APFS hook 的主版本门禁。
     bootargBeta, arrsize(bootargBeta),
-    KernelVersion::Monterey,
+    KernelVersion::Sonoma,
     KernelVersion::Tahoe,
     []() { apfsVerifyFixupStart(); }
 };

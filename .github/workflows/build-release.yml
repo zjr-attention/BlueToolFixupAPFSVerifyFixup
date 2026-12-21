@@ -73,15 +73,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          kext=Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext
-          test -d "$kext"
-          codesign --verify --deep --strict --verbose=2 "$kext"
-          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$kext/Contents/Info.plist")
-          test "$bundle_id" = "com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup"
-          /usr/libexec/PlistBuddy \
-            -c "Print :IOKitPersonalities:$bundle_id:IOClass" \
-            "$kext/Contents/Info.plist" >/dev/null
-          file "$kext/Contents/MacOS/BlueToolFixupAPFSVerifyFixup" | grep -F 'x86_64'
+          for configuration in Release Debug; do
+            kext="Build/Products/$configuration/BlueToolFixupAPFSVerifyFixup.kext"
+            test -d "$kext"
+            codesign --verify --deep --strict --verbose=2 "$kext"
+            bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$kext/Contents/Info.plist")
+            test "$bundle_id" = "com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup"
+            /usr/libexec/PlistBuddy \
+              -c "Print :IOKitPersonalities:$bundle_id:IOClass" \
+              "$kext/Contents/Info.plist" >/dev/null
+            file "$kext/Contents/MacOS/BlueToolFixupAPFSVerifyFixup" | grep -F 'x86_64'
+          done
 
       - name: Package release files
         shell: bash
@@ -91,16 +93,20 @@ jobs:
             BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj | head -1)
           test -n "$version"
           tag="v${version}-build.${GITHUB_RUN_NUMBER}"
-          kext="BlueToolFixupAPFSVerifyFixup-${version}-build.${GITHUB_RUN_NUMBER}.kext"
           mkdir -p dist
-          cp -R Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext "dist/$kext"
+          for configuration in Release Debug; do
+            kext="BlueToolFixupAPFSVerifyFixup-${version}-build.${GITHUB_RUN_NUMBER}-${configuration}.kext"
+            mkdir -p "dist/staging/$configuration"
+            # .kext is a bundle directory; gh cannot upload directories, so archive it.
+            cp -R "Build/Products/$configuration/BlueToolFixupAPFSVerifyFixup.kext" "dist/staging/$configuration/$kext"
+            tar -czf "dist/${kext%.kext}.tar.gz" -C "dist/staging/$configuration" "$kext"
+          done
+          find dist/staging -mindepth 1 -delete; rmdir dist/staging
           {
             echo "VERSION=$version"
             echo "TAG=$tag"
-            echo "KEXT=$kext"
             echo "RELEASE_TITLE=BlueToolFixupAPFSVerifyFixup v${version} build ${GITHUB_RUN_NUMBER}"
           } >> "$GITHUB_ENV"
-
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -126,12 +132,12 @@ jobs:
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/$KEXT" --clobber
+            gh release upload "$TAG" dist/*.tar.gz --clobber
             gh release edit "$TAG" \
               --title "$RELEASE_TITLE" \
               --notes-file release-notes.md
           else
-            gh release create "$TAG" "dist/$KEXT" \
+            gh release create "$TAG" dist/*.tar.gz \
               --title "$RELEASE_TITLE" \
               --notes-file release-notes.md \
               --target "$GITHUB_SHA"

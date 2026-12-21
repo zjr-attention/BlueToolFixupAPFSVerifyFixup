@@ -98,14 +98,17 @@ hook 状态和计数器通过线程调用发布到 IORegistry 根节点，而不
 ```
 
 `Scripts/prepare-deps.sh` 会拉取固定提交的 `Lilu` 1.7.3 和 `MacKernelSDK`。
-`Scripts/build.sh` 也会调用该脚本，然后运行带 sanitizer 的主机测试、编译
-Release x86_64 kext、执行 ad-hoc 签名并校验签名。
+`Scripts/build.sh` 也会调用该脚本，然后运行带 sanitizer 的主机测试，再同时
+编译 Release 与 Debug 两套 x86_64 kext（Debug 配置定义 `DEBUG=1` 并嵌入
+`dwarf` 符号），并对每个产物执行 ad-hoc 签名和校验。
 
 - 构建日志：`~/Desktop/BlueToolFixupAPFSVerifyFixup-build.log`
-- 构建产物：`Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext`
+- 构建产物：`Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext` 和
+  `Build/Products/Debug/BlueToolFixupAPFSVerifyFixup.kext`
 
-可通过 `BUILD_LOG`、`BUILD_PRODUCTS` 覆盖上述路径， 或通过 `CONFIGURATION`
-选择其他 Xcode 构建配置。
+可通过 `BUILD_LOG`、`BUILD_PRODUCTS` 覆盖上述路径，通过 `CONFIGURATIONS`
+选择部分配置（例如 `CONFIGURATIONS=Release`），或通过旧的 `CONFIGURATION`
+只构建单一配置。
 
 ## OpenCore 安装
 

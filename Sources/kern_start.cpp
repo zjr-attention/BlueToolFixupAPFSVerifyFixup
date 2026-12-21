@@ -253,7 +253,7 @@ static void findEarlyAPFSVerify() {
     gEarlyAPFSVerify = 0;
     MachInfo *kernel = MachInfo::create();
     if (!kernel) {
-        SYSLOG(MODULE_SHORT, "cannot allocate MachInfo for Boot KC lookup");
+        DBGLOG(MODULE_SHORT, "cannot allocate MachInfo for Boot KC lookup");
         return;
     }
     const mach_vm_address_t kernelBase = kernel->findKernelBase();
@@ -262,9 +262,9 @@ static void findEarlyAPFSVerify() {
     if (kernelBase && findKCSymbol(nullptr, readRunningKC, kernelBase,
             "com.apple.filesystems.apfs", "_apfs_vnop_verify", symbol) == KCSymbolResult::Found) {
         gEarlyAPFSVerify = symbol;
-        SYSLOG(MODULE_SHORT, "resolved _apfs_vnop_verify from Boot KC at %llx", symbol);
+        DBGLOG(MODULE_SHORT, "resolved _apfs_vnop_verify from Boot KC at %llx", symbol);
     } else {
-        SYSLOG(MODULE_SHORT, "Boot KC lookup did not resolve _apfs_vnop_verify");
+        DBGLOG(MODULE_SHORT, "Boot KC lookup did not resolve _apfs_vnop_verify");
     }
 }
 
@@ -302,7 +302,7 @@ static void patcherLoaded(void *, KernelPatcher &patcher) {
     if (patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1)) {
         storeFlagAtomic(gCodeSignHookInstalled, true);
         setHookStatus(gDiagnostics.codeSignHook, HookStatus::Installed);
-        SYSLOG(MODULE_SHORT, "_cs_validate_page hook installed");
+        DBGLOG(MODULE_SHORT, "_cs_validate_page hook installed");
     } else {
         setHookStatus(gDiagnostics.codeSignHook, HookStatus::InstallFailed);
         __atomic_store_n(&gOriginalCSValidate, 0, __ATOMIC_RELEASE);
@@ -387,7 +387,10 @@ static void installAPFSVerifyHook(KernelPatcher &patcher, size_t index,
         setHookStatus(gDiagnostics.apfsVerifyHook, HookStatus::UnsupportedShortJump);
     else
         setHookStatus(gDiagnostics.apfsVerifyHook, HookStatus::UnsafeExistingHook);
-    SYSLOG(MODULE_SHORT, "APFS verify hook %s", installed ? "installed" : "not installed safely");
+    if (installed)
+        DBGLOG(MODULE_SHORT, "APFS verify hook installed");
+    else
+        SYSLOG(MODULE_SHORT, "APFS verify hook not installed safely");
     requestPublish();
 }
 

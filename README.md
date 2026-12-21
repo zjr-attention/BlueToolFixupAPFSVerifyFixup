@@ -109,14 +109,17 @@ metadata test.
 ```
 
 `Scripts/prepare-deps.sh` fetches pinned commits of `Lilu` 1.7.3 and `MacKernelSDK`.
-`Scripts/build.sh` also invokes it, runs the sanitizer-backed host tests, builds
-the Release x86_64 kext, ad-hoc signs it, and verifies the signature.
+`Scripts/build.sh` also invokes it, runs the sanitizer-backed host tests, then
+builds both the Release and Debug x86_64 kexts (the Debug configuration defines
+`DEBUG=1` and embeds `dwarf` symbols), ad-hoc signing and verifying each one.
 
 - Build log: `~/Desktop/BlueToolFixupAPFSVerifyFixup-build.log`
-- Product: `Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext`
+- Products: `Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext` and
+  `Build/Products/Debug/BlueToolFixupAPFSVerifyFixup.kext`
 
-Set `BUILD_LOG` or `BUILD_PRODUCTS` to override those paths, or `CONFIGURATION`
-to select another Xcode configuration.
+Set `BUILD_LOG` or `BUILD_PRODUCTS` to override those paths, `CONFIGURATIONS`
+to select a subset (for example `CONFIGURATIONS=Release`), or the legacy
+`CONFIGURATION` to build exactly one configuration.
 
 ## OpenCore Installation
 

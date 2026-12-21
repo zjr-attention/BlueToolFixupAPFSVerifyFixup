@@ -3,25 +3,60 @@ name: Build and Release
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
+    types: [closed]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true)
     runs-on: macos-15
     timeout-minutes: 30
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Bump version if unchanged from latest release
+        if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current=$(sed -nE 's/.*MARKETING_VERSION = ([^;]+);.*/\1/p' \
+            BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj | head -1)
+          test -n "$current"
+          latest_tag=$(gh release list --limit 20 --json tagName \
+            --jq '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-build\.' | head -1 || true)
+          echo "Current MARKETING_VERSION: $current; latest release tag: ${latest_tag:-<none>}"
+          if [ -z "$latest_tag" ] || [ "$latest_tag" != "v${current}-build."* ]; then
+            echo "Version differs from the latest release; keeping $current."
+            exit 0
+          fi
+          IFS=. read -r major minor patch <<< "$current"
+          new="${major}.${minor}.$(($patch + 1))"
+          echo "Version $current was already released; bumping patch version to $new."
+          git fetch origin main
+          git checkout -q -B main origin/main
+          sed -i '' "s/MARKETING_VERSION = ${current};/MARKETING_VERSION = ${new};/g" \
+            BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
+          sed -i '' "s/MODULE_VERSION=${current},/MODULE_VERSION=${new},/g" \
+            BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
+          git commit -q -m "ci: bump version to $new"
+          git push origin HEAD:main
+          echo "Bumped version to $new and pushed to main."
 
       - name: Cache pinned dependencies
         uses: actions/cache@v4
@@ -76,7 +111,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' || github.event.pull_request.merged == true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

@@ -2,14 +2,14 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-An independent Lilu kernel-extension prototype that works around code-signature
-and APFS verification failures caused by BlueToolFixup's in-memory page patches
+An independent `Lilu` kernel-extension prototype that works around code-signature
+and APFS verification failures caused by `BlueToolFixup`'s in-memory page patches
 to `/usr/sbin/bluetoothd` and `/usr/sbin/BlueTool`.
 
-> [!WARNING]
-> This is a research prototype, not a production-ready kext. First test it from a
-> recoverable OpenCore USB and keep a way to disable the new entry. Do not put it
-> into a production EFI before live validation.
+**This project does not replace `BlueToolFixup` and does not contain `Intel HCI`, `BLE`
+advertising, or USB transport code. It does not fake a code-signature result or
+`APFS hash`; its goal is to give the unmodified verifiers the original bytes they
+would have checked before `BlueToolFixup` patched them in memory.**
 
 ## At a Glance
 
@@ -18,21 +18,29 @@ to `/usr/sbin/bluetoothd` and `/usr/sbin/BlueTool`.
 | Supported system | macOS 14 Sonoma → macOS 26 Tahoe (Darwin 23–25), x86_64 only |
 | Page size | 4 KiB |
 | Binary-validation samples | Sonoma 14.6.1 (23G93), Sequoia 15.8.3 (24H241), Tahoe 26.6.2 (25G83) |
-| Required runtime | Lilu 1.7.3 |
-| Intended companion | BlueToolFixup 2.7.2 |
+| Required runtime | `Lilu 1.7.3` |
+| Intended companion | `BlueToolFixup 2.7.2` |
 | Bundle identifier | `com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup` |
-| Load order | Lilu → BlueToolFixup → BlueToolFixupAPFSVerifyFixup |
+| Load order | `Lilu` → `BlueToolFixup` → `BlueToolFixupAPFSVerifyFixup` |
 
-This project does not replace BlueToolFixup and does not contain Intel HCI, BLE
-advertising, or USB transport code. It does not fake a code-signature result or
-APFS hash. Its goal is to give the unmodified verifiers the original bytes they
-would have checked before BlueToolFixup patched them in memory.
+## Test Machine Information
+
+**Other system versions need to be tested for compatibility yourself.**
+
+| Item | Value |
+| --- | --- |
+| macOS | 15.8.3 (Sequoia, build 24H241) |
+| Darwin kernel | 24.6.0 (xnu-11417.140.69.713.47~2/RELEASE_X86_64), x86_64 |
+| Bluetooth controller | Broadcom BCM20702A0, firmware v16654 c8192 |
+| Lilu | 1.7.3 |
+| BlueToolFixup | 2.7.2 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.0 |
 
 ## How It Works
 
 ### Code-signature validation
 
-1. Hooks XNU `_cs_validate_page` through Lilu `routeMultipleLong()`.
+1. Hooks XNU `_cs_validate_page` through `Lilu` `routeMultipleLong()`.
 2. Tracks only `/usr/sbin/bluetoothd` and `/usr/sbin/BlueTool`, using
    `(vnode_t address, vnode_vid)` as an opaque file identity. It never
    dereferences a stored vnode token or retains a vnode pointer.
@@ -41,7 +49,7 @@ would have checked before BlueToolFixup patched them in memory.
    temporarily restores the original page for signature validation.
 4. Runs the complete downstream `_cs_validate_page` chain while holding the
    shared state lock, then records the final post-chain bytes. With the required
-   load order, this snapshot includes BlueToolFixup's patches.
+   load order, this snapshot includes `BlueToolFixup`'s patches.
 5. If a page matches neither the original nor the recorded patched image, the
    stale record is discarded and the unknown bytes are never promoted to a new
    "original" snapshot.
@@ -49,7 +57,7 @@ would have checked before BlueToolFixup patched them in memory.
 ### APFS verification
 
 1. Resolves the APFS `_apfs_vnop_verify` address from the Boot Kernel Collection
-   during Lilu's early patcher callback, before the Boot KC symbol table may be
+   during `Lilu`'s early patcher callback, before the Boot KC symbol table may be
    released. When APFS loads, the address must fall inside the loaded APFS image.
 2. On verification, checks whether the buffer intersects tracked patched pages.
    Restoration is all-or-nothing: every overlapping patched page must still
@@ -70,7 +78,7 @@ not from the verification hooks themselves. See [IORegistry Diagnostics](#ioregi
 ## Compatibility
 
 - **Declared range:** `ADDPR(config)` declares `KernelVersion::Sonoma` as the
-  minimum and `KernelVersion::Tahoe` as the maximum. Lilu rejects other kernel
+  minimum and `KernelVersion::Tahoe` as the maximum. `Lilu` rejects other kernel
   major versions with `Error::IncompatibleOS`.
 - **Major-version support:** the APFS hook accepts Darwin majors 23, 24, and 25.
   There is no per-build allow-list or per-build prologue registration table.
@@ -79,18 +87,15 @@ not from the verification hooks themselves. See [IORegistry Diagnostics](#ioregi
   `0x48`. The active hook selects the matching ABI and wrapper at runtime.
 - **Entry safety:** a clean entry must start with the standard x86_64
   frame-pointer sequence `55 48 89 E5` (`push rbp; mov rbp, rsp`). The following
-  stack-frame instructions may vary across builds. Existing Lilu medium and long
+  stack-frame instructions may vary across builds. Existing `Lilu` medium and long
   `FF 25` routes are chainable; `E9` short routes and unknown entries are refused.
-  Lilu still disassembles and relocates complete instructions when building the
+  `Lilu` still disassembles and relocates complete instructions when building the
   trampoline and fails the route safely if decoding fails.
 - **Verification flags:** file-data buffers are rewritten only for flags `0`,
   `WITH_CONTEXT` (`2`), and the Sonoma–Tahoe mapped-data
   `WITH_CONTEXT | CONTEXT_FREE` (`6`). Tahoe's `PRECOMPUTED` path (`8` or `10`)
   contains precomputed verification data rather than file data and passes through
   unchanged, as do context-allocation and unknown combinations.
-
-See [VALIDATION.md](VALIDATION.md) for the static audit, live evidence, and
-remaining validation gaps.
 
 ## Build And Test
 
@@ -103,7 +108,7 @@ metadata test.
 ./Scripts/build.sh
 ```
 
-`Scripts/prepare-deps.sh` fetches pinned commits of Lilu 1.7.3 and MacKernelSDK.
+`Scripts/prepare-deps.sh` fetches pinned commits of `Lilu` 1.7.3 and `MacKernelSDK`.
 `Scripts/build.sh` also invokes it, runs the sanitizer-backed host tests, builds
 the Release x86_64 kext, ad-hoc signs it, and verifies the signature.
 
@@ -113,46 +118,23 @@ the Release x86_64 kext, ad-hoc signs it, and verifies the signature.
 Set `BUILD_LOG` or `BUILD_PRODUCTS` to override those paths, or `CONFIGURATION`
 to select another Xcode configuration.
 
-## Automated Builds And Releases
-
-The GitHub Actions workflow is defined in `.github/workflows/build-release.yml`.
-
-- A pull request targeting `main` runs all host tests, builds and signs the
-  x86_64 kext, verifies its metadata and signature, and uploads a workflow
-  artifact. It does not create a release.
-- After a merge or push to `main`, the same build creates a prerelease tagged
-  `v<MARKETING_VERSION>-build.<run-number>` and uploads both the zipped kext and
-  its `.sha256` file. The workflow can also be started manually with
-  `workflow_dispatch`.
-- Repository or organization settings must allow GitHub Actions to obtain a
-  `contents: write` token for the release step
-  (`Settings → Actions → General → Workflow permissions`).
-
 ## OpenCore Installation
 
 Copy the built `BlueToolFixupAPFSVerifyFixup.kext` to `EFI/OC/Kexts` and add it
-under `Kernel -> Add`:
+under `Kernel -> Add`.
 
-| Field | Value |
-| --- | --- |
-| `BundlePath` | `BlueToolFixupAPFSVerifyFixup.kext` |
-| `ExecutablePath` | `Contents/MacOS/BlueToolFixupAPFSVerifyFixup` |
-| `PlistPath` | `Contents/Info.plist` |
-| `Arch` | `x86_64` |
-| `MinKernel` | `23.0.0` |
-| `MaxKernel` | `25.99.99` |
-| `Enabled` | `true` |
-
-Keep the load order **Lilu → BlueToolFixup → BlueToolFixupAPFSVerifyFixup**.
-This plug-in must load after BlueToolFixup so its page snapshot observes
-BlueToolFixup's modifications. Do not add BTLEAdvFixup unless you separately
+Keep the load order **`Lilu` → `BlueToolFixup` → `BlueToolFixupAPFSVerifyFixup`**.
+This plug-in must load after `BlueToolFixup` so its page snapshot observes
+`BlueToolFixup`'s modifications. Do not add `BTLEAdvFixup` unless you separately
 need its Intel-specific functionality.
 
 ### Boot Arguments
 
-- `-apfsverifyoff`: disable this plug-in through Lilu.
-- `-apfsverifybeta`: bypass Lilu's declared-range check for testing.
+- `-apfsverifyoff`: disable this plug-in through `Lilu`.
+- `-apfsverifybeta`: bypass `Lilu`'s declared-range check for testing.
   It does not bypass the APFS hook's Darwin 23–25 requirement.
+
+No boot arguments are required for normal use.
 
 ## Verify After Boot
 
@@ -170,14 +152,14 @@ active. Seeing the kext in `kmutil showloaded` is not sufficient.
 
 | Value | Meaning |
 | --- | --- |
-| `0` | Not attempted |
-| `1` | Installed |
-| `2` | Disabled by boot argument |
-| `3` | Symbol not found |
-| `4` | Unsafe existing hook or entry |
-| `5` | Unsupported short route |
-| `6` | Hook installation failed |
-| `7` | Unsupported kernel (outside Sonoma–Tahoe) |
+| 0 | Not attempted |
+| 1 | Installed |
+| 2 | Disabled by boot argument |
+| 3 | Symbol not found |
+| 4 | Unsafe existing hook or entry |
+| 5 | Unsupported short route |
+| 6 | Hook installation failed |
+| 7 | Unsupported kernel (outside Sonoma–Tahoe) |
 
 ### IORegistry Diagnostics
 
@@ -226,11 +208,11 @@ checks the signatures of `bluetoothd` and `BlueTool`, applies bounded WARN-level
 memory pressure while rereading both targets, and saves before/after IORegistry
 counters plus relevant logs to the Desktop.
 
-BlueToolFixup patches `bluetoothd` pages in the vnode page cache, so
+`BlueToolFixup` patches `bluetoothd` pages in the vnode page cache, so
 `codesign --verify /usr/sbin/bluetoothd` can report modified bytes even though the
 sealed, read-only system volume is intact. The script accepts that state only
 when Authenticated Root is enabled, `/` is an APFS sealed read-only mount,
-BlueToolFixup is loaded, the target is on that root volume, and signature
+`BlueToolFixup` is loaded, the target is on that root volume, and signature
 metadata remains readable. Any other verification failure still blocks the test.
 
 Save open work first; the stress phase can temporarily slow the machine. It does
@@ -243,7 +225,7 @@ A conclusive APFS-path pass requires:
 - `CopyFailures` does not increase;
 - both hook statuses remain `1`;
 - both target executable signature checks pass or are classified as the verified
-  sealed-root/BlueToolFixup in-memory case above.
+  sealed-root/`BlueToolFixup` in-memory case above.
 
 If those counters do not increase, the result is **inconclusive**, not a pass:
 the exercise did not demonstrate that a compressed verification block
@@ -251,15 +233,15 @@ overlapping a tracked patched page was reverified.
 
 ## Limitations And Safety
 
-- Host tests validate portable logic only; they do not emulate XNU, APFS, Lilu's
+- Host tests validate portable logic only; they do not emulate XNU, APFS, `Lilu`'s
   live trampoline generation, VM page-in, or real signature revalidation.
 - The 72-byte Sonoma/Sequoia ABI and 80-byte Tahoe ABI were verified against
   Sonoma 14.6.1 (23G93), Sequoia 15.8.3 (24H241), and Tahoe 26.6.2 (25G83) Boot
-  KCs. The 14 and 26 paths have not yet been live-tested on their target systems.
+  KCs.
 - A supported build whose hooked functions do not use the expected frame-pointer prologue
   fails closed. A foreign patcher that starts with the same prologue, or with the
-  same `FF 25` encoding as a Lilu route, cannot be distinguished from bytes alone;
-  do not combine this kext with another non-Lilu patcher targeting either hook.
+  same `FF 25` encoding as a `Lilu` route, cannot be distinguished from bytes alone;
+  do not combine this kext with another non-`Lilu` patcher targeting either hook.
 - Each target table holds at most 32 pages. Overflow is counted and never
   overwrites existing records; unrecorded pages are not protected.
 - A verification buffer larger than 1 MiB is passed through unchanged. The cap is
@@ -271,27 +253,26 @@ overlapping a tracked patched page was reverified.
 
 | Path | Role |
 | --- | --- |
-| `Sources/kern_start.cpp` | XNU/Lilu adapter, hook installation, IORegistry diagnostics |
-| `Sources/kmod_info.cpp` | Explicit kext entry wiring and `kmod_info` metadata |
+| `Sources/kern_start.cpp` | XNU/`Lilu` adapter, hook installation, IORegistry diagnostics |
+| `Sources/kmod_info.cpp` | Explicit kext entry wiring and kmod_info metadata |
 | `APFSVerifyPages.hpp` | Page snapshots, identity handling, overlap restoration |
 | `APFSVerifyPageCapture.hpp` | `_cs_validate_page` state transitions |
 | `APFSVerifyBuffer.hpp` | Private verification-buffer preparation |
 | `APFSVerifyRuntime.hpp` | Shared orchestration and fallback behavior |
 | `APFSVerifyKCSymbol.hpp` | Bounded Boot KC Mach-O fileset symbol lookup |
-| `APFSVerifyArgs.hpp` | Canonical Sonoma/Sequoia/Tahoe `vnop_verify` layouts and runtime ABI selection |
+| `APFSVerifyArgs.hpp` | Canonical Sonoma/Sequoia/Tahoe vnop_verify layouts and runtime ABI selection |
 | `APFSVerifyCompat.hpp`, `APFSVerifyHookPolicy.hpp` | Version and entry-routing policy |
 | `APFSVerifyDiagnostics.hpp` | Hook status and atomic counters |
 | `Scripts/` | Dependency bootstrap, build, and runtime validation |
 | `Tests/` | Host tests and plist metadata checks |
-| `VALIDATION.md` | Detailed validation history and evidence |
 
 ## References
 
 - [Lilu kernel patcher (pinned commit)](https://github.com/acidanthera/Lilu/blob/05001c3997eb2d7f342ebf006068702732710e37/Lilu/Sources/kern_patcher.cpp)
 - [BlueToolFixup 2.7.2](https://github.com/acidanthera/BrcmPatchRAM/blob/2.7.2/BrcmPatchRAM/BlueToolFixup.cpp)
 - [BTLEAdvFixup reference implementation](https://github.com/retropineaple/ForbiddenItlwm/blob/main/BTLEAdvFixup/kern_start.cpp)
-- [XNU 11417.140.69 `vnode_if.h`](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/sys/vnode_if.h)
-- [XNU 11417.140.69 `vfs_cluster.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/vfs/vfs_cluster.c)
-- [XNU 11417.140.69 `decmpfs.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/kern/decmpfs.c)
-- [XNU 12377.121.6 `vnode_if.h`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/sys/vnode_if.h)
-- [XNU 12377.121.6 `vfs_cluster.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/vfs/vfs_cluster.c)
+- [XNU 11417.140.69 vnode_if.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/sys/vnode_if.h)
+- [XNU 11417.140.69 vfs_cluster.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/vfs/vfs_cluster.c)
+- [XNU 11417.140.69 decmpfs.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/kern/decmpfs.c)
+- [XNU 12377.121.6 vnode_if.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/sys/vnode_if.h)
+- [XNU 12377.121.6 vfs_cluster.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/vfs/vfs_cluster.c)

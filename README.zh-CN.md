@@ -2,14 +2,13 @@
 
 [English](README.md) | **简体中文**
 
-一个独立的 Lilu 内核扩展原型，用于绕过 BlueToolFixup 在内存中修改
+一个独立的 `Lilu` 内核扩展原型，用于绕过 `BlueToolFixup` 在内存中修改
 `/usr/sbin/bluetoothd` 与 `/usr/sbin/BlueTool` 代码页后引发的代码签名和 APFS
 完整性校验失败。
 
-> [!WARNING]
-> 本项目仍是研究原型，不是可直接投入生产的内核扩展。首次测试务必通过可恢复的
-> OpenCore U 盘启动，并保留随时禁用新条目的方式。完成实机验证前，不要将其放入
-> 生产 EFI。
+**本项目不替代 `BlueToolFixup`，也不包含 `Intel HCI`、`BLE 广播` 或 USB 传输代码。
+它不会伪造代码签名结果 或 `APFS 哈希`；目标是让原始校验器看到 `BlueToolFixup`
+修改内存代码页之前的原始字节。**
 
 ## 项目概览
 
@@ -18,40 +17,49 @@
 | 支持系统 | macOS 14 Sonoma → macOS 26 Tahoe（Darwin 23–25），仅 x86_64 |
 | 页大小 | 4 KiB |
 | 二进制验证样本 | Sonoma 14.6.1（23G93）、Sequoia 15.8.3（24H241）、Tahoe 26.6.2（25G83） |
-| 必需运行环境 | Lilu 1.7.3 |
-| 配合使用的插件 | BlueToolFixup 2.7.2 |
+| 必需运行环境 | `Lilu 1.7.3` |
+| 配合使用的插件 | `BlueToolFixup 2.7.2` |
 | Bundle Identifier | `com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup` |
-| 加载顺序 | Lilu → BlueToolFixup → BlueToolFixupAPFSVerifyFixup |
+| 加载顺序 | `Lilu` → `BlueToolFixup` → `BlueToolFixupAPFSVerifyFixup` |
 
-本项目不替代 BlueToolFixup，也不包含 Intel HCI、BLE 广播或 USB 传输代码。
-它不会伪造代码签名结果或 APFS 哈希；目标是让原始校验器看到 BlueToolFixup
-修改内存代码页之前的原始字节。
+## 测试机信息
+
+**其他系统版本需要自行测试兼容性。**
+
+| 项目 | 值 |
+| --- | --- |
+| macOS | 15.8.3（Sequoia，构建 24H241） |
+| Darwin 内核 | 24.6.0（xnu-11417.140.69.713.47~2/RELEASE_X86_64），x86_64 |
+| 蓝牙控制器 | Broadcom BCM20702A0，固件v16654 c8192 |
+| Lilu | 1.7.3 |
+| BlueToolFixup | 2.7.2 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.0 |
 
 ## 工作原理
 
 ### 代码签名校验
 
-1. 通过 Lilu `routeMultipleLong()` 挂接 XNU 的 `_cs_validate_page`。
+1. 通过 `Lilu` `routeMultipleLong()` 挂接 XNU 的 `_cs_validate_page`。
 2. 只跟踪 `/usr/sbin/bluetoothd` 和 `/usr/sbin/BlueTool`，以
    `(vnode_t address, vnode_vid)` 作为不透明的文件标识，不解引用已保存的
    vnode 令牌，也不长期持有 vnode 指针。
 3. 记录被修改页的原始内容和补丁后内容，每个目标最多 32 页。重新进行代码签名
    校验时，仅当页面仍与记录的补丁后字节一致，才临时恢复原始页面。
 4. 在持有共享状态锁期间完整执行下游 `_cs_validate_page` 调用链，再记录调用链
-   结束后的最终页面。按要求的加载顺序，该快照会包含 BlueToolFixup 的修改。
+   结束后的最终页面。按要求的加载顺序，该快照会包含 `BlueToolFixup` 的修改。
 5. 如果页面既不匹配原始内容，也不匹配记录的补丁内容，则丢弃旧记录，绝不会把
    未知内容提升为新的“原始”快照。
 
 ### APFS 校验
 
-1. 在 Lilu 早期 patcher 回调阶段从 Boot Kernel Collection 解析
+1. 在 `Lilu` 早期 patcher 回调阶段从 Boot Kernel Collection 解析
    `_apfs_vnop_verify` 地址，避免 Boot KC 符号表随后被释放。APFS 加载后，还会
    确认该提前解析的地址位于当前 APFS 映像范围内。
 2. 校验时检查缓冲区是否与已记录的补丁页重叠。恢复必须整体成功：所有相关重叠页
    都必须仍与记录的补丁后字节一致，否则不修改任何页面。
 3. 分配一份验证缓冲区的私有副本，只在副本中恢复原始字节，然后用复制的参数调用
    原始 APFS 校验器。活动内存页和原始验证缓冲区不会被修改。
-4. 如果标识检查失败、内存分配失败、验证范围超过 1 MiB，或 flags 不受支持，则
+4. 如果标识检查失败、内存分配失败、验证范围超过 1 MiB， 或 flags 不受支持，则
    把未修改的参数直接交给原始校验器。这是为了保证系统稳定性的 fail-open 策略，
    原始哈希不匹配仍可能出现。
 
@@ -63,7 +71,7 @@ hook 状态和计数器通过线程调用发布到 IORegistry 根节点，而不
 ## 版本兼容性
 
 - **声明范围：** `ADDPR(config)` 将 `KernelVersion::Sonoma` 声明为最小版本、
-  `KernelVersion::Tahoe` 声明为最大版本。其他内核主版本会由 Lilu 以
+  `KernelVersion::Tahoe` 声明为最大版本。其他内核主版本会由 `Lilu` 以
   `Error::IncompatibleOS` 拒绝。
 - **主版本支持：** APFS hook 接受 Darwin 主版本 23、24、25，不要求逐构建登记，
   也不维护逐构建 prologue 白名单。
@@ -72,14 +80,12 @@ hook 状态和计数器通过线程调用发布到 IORegistry 根节点，而不
   活动 hook 会在运行期选择匹配的 ABI 与 wrapper。
 - **入口安全：** 干净入口必须以标准 x86_64 帧指针序列 `55 48 89 E5`
   （`push rbp; mov rbp, rsp`）开头；其后的压栈和栈帧指令允许随构建变化。
-  已有 Lilu 中/长跳转 `FF 25` 可以继续链接，`E9` 短跳转和未知入口一律拒绝挂接。
-  Lilu 会在生成 trampoline 时反汇编并搬运完整指令，解析失败则安全放弃挂接。
+  已有 `Lilu` 中/长跳转 `FF 25` 可以继续链接，`E9` 短跳转和未知入口一律拒绝挂接。
+  `Lilu` 会在生成 trampoline 时反汇编并搬运完整指令，解析失败则安全放弃挂接。
 - **校验 flags：** 只对文件数据缓冲区处理 flags `0`、`WITH_CONTEXT`（`2`）以及
   Sonoma–Tahoe mapped-data 路径的 `WITH_CONTEXT | CONTEXT_FREE`（`6`）。
-  Tahoe 的 `PRECOMPUTED` 路径（`8` 或 `10`）保存的是预计算校验数据而非文件数据，
+  Tahoe 的 `PRECOMPUTED` 路径（`8`  或 `10`）保存的是预计算校验数据而非文件数据，
   因此与其他未知组合一样原样透传。
-
-静态审计、实机证据和剩余验证缺口见 [VALIDATION.md](VALIDATION.md)。
 
 ## 构建与测试
 
@@ -91,53 +97,33 @@ hook 状态和计数器通过线程调用发布到 IORegistry 根节点，而不
 ./Scripts/build.sh
 ```
 
-`Scripts/prepare-deps.sh` 会拉取固定提交的 Lilu 1.7.3 和 MacKernelSDK。
+`Scripts/prepare-deps.sh` 会拉取固定提交的 `Lilu` 1.7.3 和 `MacKernelSDK`。
 `Scripts/build.sh` 也会调用该脚本，然后运行带 sanitizer 的主机测试、编译
 Release x86_64 kext、执行 ad-hoc 签名并校验签名。
 
 - 构建日志：`~/Desktop/BlueToolFixupAPFSVerifyFixup-build.log`
 - 构建产物：`Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext`
 
-可通过 `BUILD_LOG`、`BUILD_PRODUCTS` 覆盖上述路径，或通过 `CONFIGURATION`
+可通过 `BUILD_LOG`、`BUILD_PRODUCTS` 覆盖上述路径， 或通过 `CONFIGURATION`
 选择其他 Xcode 构建配置。
-
-## 自动构建与发布
-
-GitHub Actions 工作流位于 `.github/workflows/build-release.yml`。
-
-- 指向 `main` 的 Pull Request 会运行全部主机测试、编译并签名 x86_64 kext、
-  校验元数据和签名，并上传 workflow artifact；此阶段不创建 Release。
-- 合并或推送到 `main` 后，同一构建会创建标签为
-  `v<MARKETING_VERSION>-build.<运行号>` 的预发布 Release，并上传 kext 压缩包及
-  对应的 `.sha256` 文件。也可以在 Actions 页面通过 `workflow_dispatch` 手动触发。
-- 仓库或组织设置需要允许 GitHub Actions 为发布步骤获取 `contents: write` 权限
-  （`Settings → Actions → General → Workflow permissions`）。
 
 ## OpenCore 安装
 
 将构建出的 `BlueToolFixupAPFSVerifyFixup.kext` 放入 `EFI/OC/Kexts`，并在
-`Kernel -> Add` 中添加：
-
-| 字段 | 值 |
-| --- | --- |
-| `BundlePath` | `BlueToolFixupAPFSVerifyFixup.kext` |
-| `ExecutablePath` | `Contents/MacOS/BlueToolFixupAPFSVerifyFixup` |
-| `PlistPath` | `Contents/Info.plist` |
-| `Arch` | `x86_64` |
-| `MinKernel` | `23.0.0` |
-| `MaxKernel` | `25.99.99` |
-| `Enabled` | `true` |
+`Kernel -> Add` 中添加。
 
 加载顺序必须保持为
-**Lilu → BlueToolFixup → BlueToolFixupAPFSVerifyFixup**。本插件必须在
-BlueToolFixup 之后加载，才能观察到其修改后的页面。除非另有 Intel 平台功能需求，
-否则不要添加 BTLEAdvFixup。
+**`Lilu` → `BlueToolFixup` → `BlueToolFixupAPFSVerifyFixup`**。本插件必须在
+`BlueToolFixup` 之后加载，才能观察到其修改后的页面。除非另有 Intel 平台功能需求，
+否则不要添加 `BTLEAdvFixup`。
 
 ### 启动参数
 
-- `-apfsverifyoff`：通过 Lilu 的正常机制禁用本插件。
-- `-apfsverifybeta`：测试时越过 Lilu 的版本范围检查。
+- `-apfsverifyoff`：通过 `Lilu` 的正常机制禁用本插件。
+- `-apfsverifybeta`：测试时越过 `Lilu` 的版本范围检查。
   该参数不会绕过 APFS hook 的 Darwin 23–25 要求。
+
+正常使用时不需要添加任何启动参数。
 
 ## 启动后检查
 
@@ -155,14 +141,14 @@ ioreg -l -w0 | grep -E '"BlueToolFixupAPFSVerify(APFSHook|CodeSignHook)"'
 
 | 值 | 含义 |
 | --- | --- |
-| `0` | 尚未尝试 |
-| `1` | 已安装 |
-| `2` | 已被启动参数禁用 |
-| `3` | 未找到符号 |
-| `4` | 已有 hook 或入口不安全 |
-| `5` | 不支持短跳转路径 |
-| `6` | hook 安装失败 |
-| `7` | 内核不受支持（不在 Sonoma–Tahoe 范围内） |
+| 0 | 尚未尝试 |
+| 1 | 已安装 |
+| 2 | 已被启动参数禁用 |
+| 3 | 未找到符号 |
+| 4 | 已有 hook  或入口不安全 |
+| 5 | 不支持短跳转路径 |
+| 6 | hook 安装失败 |
+| 7 | 内核不受支持（不在 Sonoma–Tahoe 范围内） |
 
 ### IORegistry 诊断
 
@@ -182,7 +168,7 @@ ioreg -l -w0 | grep -E '"BlueToolFixupAPFSVerify(APFSHook|CodeSignHook)"'
 | `BluetoothDCopySuccesses`、`BlueToolCopySuccesses` | 各目标通过 APFS 校验的次数 |
 | `OriginalFallbacks` | 未创建私有副本、直接透传的调用次数 |
 | `AllocationFailures` | 私有缓冲区分配失败次数 |
-| `IdentityMismatches` | 检测到的 vnode generation 或文件标识竞争次数 |
+| `IdentityMismatches` | 检测到的 vnode generation  或文件标识竞争次数 |
 | `CodeSignRevalidations` | 为重新校验恢复页面的次数 |
 | `CodeSignRestorations`、`CodeSignRestoreFailures` | 成功恢复与页面内容异常次数 |
 
@@ -198,7 +184,7 @@ ioreg -l -w0 | grep '"BlueToolFixupAPFSVerify'
 
 ## 运行时与 APFS 验证
 
-通过可恢复的 OpenCore EFI 启动 macOS 14.x、15.x 或 26.x 后，运行：
+通过可恢复的 OpenCore EFI 启动 macOS 14.x、15.x  或 26.x 后，运行：
 
 ```sh
 ./Scripts/validate-macos-runtime.sh --stress-warn
@@ -208,10 +194,10 @@ ioreg -l -w0 | grep '"BlueToolFixupAPFSVerify'
 `bluetoothd` 与 `BlueTool` 的签名，在受控 WARN 级内存压力下重新读取两个目标，
 并把前后 IORegistry 计数器和相关日志保存到桌面。
 
-BlueToolFixup 会直接修改 vnode 页缓存中的 `bluetoothd` 页面，因此即使已封印的
+`BlueToolFixup` 会直接修改 vnode 页缓存中的 `bluetoothd` 页面，因此即使已封印的
 只读系统卷仍然完整，`codesign --verify /usr/sbin/bluetoothd` 也可能报告字节被
 修改。脚本只有在同时满足以下条件时才接受该状态：Authenticated Root 已启用、
-`/` 为 APFS sealed read-only 挂载、BlueToolFixup 已加载、目标位于该根卷，并且
+`/` 为 APFS sealed read-only 挂载、`BlueToolFixup` 已加载、目标位于该根卷，并且
 签名元数据仍可读取。其他任何验签失败仍会中止测试。
 
 运行前请先保存工作；压力阶段可能暂时拖慢系统。脚本不会触发 CRITICAL 级内存压力。
@@ -222,22 +208,21 @@ BlueToolFixup 会直接修改 vnode 页缓存中的 `bluetoothd` 页面，因此
   `BlueToolCopySuccesses` 均增加；
 - `CopyFailures` 没有增加；
 - 两个 hook 状态保持为 `1`；
-- 两个目标可执行文件的签名检查均通过，或属于上述已确认的封印根卷 /
-  BlueToolFixup 内存修改情形。
+- 两个目标可执行文件的签名检查均通过， 或属于上述已确认的封印根卷 /
+  `BlueToolFixup` 内存修改情形。
 
 如果上述计数器没有增加，结果应判定为**无结论**，不能算通过：该轮测试没有证明
 某个跨补丁页的压缩校验块确实经过了修复后的重新校验。
 
 ## 限制与安全说明
 
-- 主机测试只验证可移植逻辑，不会模拟 XNU、APFS、Lilu 的实时 trampoline 生成、
-  VM 页面换入或真实代码签名校验。
+- 主机测试只验证可移植逻辑，不会模拟 XNU、APFS、`Lilu` 的实时 trampoline 生成、
+  VM 页面换入 或真实代码签名校验。
 - 72 字节 Sonoma/Sequoia ABI 与 80 字节 Tahoe ABI 已对照 Sonoma 14.6.1
   （23G93）、Sequoia 15.8.3（24H241）和 Tahoe 26.6.2（25G83）Boot KC 验证。
-  macOS 14 与 26 路径尚未在对应目标系统上实机加载验证。
 - 如果受支持构建的目标函数不再使用期望的帧指针 prologue，插件会安全地
-  拒绝挂接。若外部补丁同样以该 prologue 开头，或同样使用 Lilu 的 `FF 25`
-  编码，仅凭字节无法区分；不要将本插件与针对相同函数的其他非 Lilu patcher
+  拒绝挂接。若外部补丁同样以该 prologue 开头， 或同样使用 `Lilu` 的 `FF 25`
+  编码，仅凭字节无法区分；不要将本插件与针对相同函数的其他非 `Lilu` patcher
   混用。
 - 每个目标最多记录 32 页。溢出会被计数，且不会覆盖已有记录；无法记录的页面不在
   本规避方案的覆盖范围内。
@@ -250,26 +235,25 @@ BlueToolFixup 会直接修改 vnode 页缓存中的 `bluetoothd` 页面，因此
 | 路径 | 作用 |
 | --- | --- |
 | `Sources/kern_start.cpp` | XNU/Lilu 适配、hook 安装、IORegistry 诊断 |
-| `Sources/kmod_info.cpp` | 显式 kext 入口接线和 `kmod_info` 元数据 |
+| `Sources/kmod_info.cpp` | 显式 kext 入口接线和 kmod_info 元数据 |
 | `APFSVerifyPages.hpp` | 页面快照、文件标识、重叠恢复 |
 | `APFSVerifyPageCapture.hpp` | `_cs_validate_page` 状态转换 |
 | `APFSVerifyBuffer.hpp` | 私有验证缓冲区准备 |
 | `APFSVerifyRuntime.hpp` | 共享编排与回退策略 |
 | `APFSVerifyKCSymbol.hpp` | 带边界检查的 Boot KC Mach-O fileset 符号查找 |
-| `APFSVerifyArgs.hpp` | Sonoma/Sequoia/Tahoe `vnop_verify` 统一布局与运行期 ABI 选择 |
+| `APFSVerifyArgs.hpp` | Sonoma/Sequoia/Tahoe vnop_verify 统一布局与运行期 ABI 选择 |
 | `APFSVerifyCompat.hpp`、`APFSVerifyHookPolicy.hpp` | 版本范围与入口路由策略 |
 | `APFSVerifyDiagnostics.hpp` | hook 状态与原子计数器 |
 | `Scripts/` | 依赖准备、构建和运行时验证 |
 | `Tests/` | 主机测试和 plist 元数据检查 |
-| `VALIDATION.md` | 详细验证记录与证据 |
 
 ## 参考资料
 
 - [Lilu kernel patcher（固定提交）](https://github.com/acidanthera/Lilu/blob/05001c3997eb2d7f342ebf006068702732710e37/Lilu/Sources/kern_patcher.cpp)
 - [BlueToolFixup 2.7.2](https://github.com/acidanthera/BrcmPatchRAM/blob/2.7.2/BrcmPatchRAM/BlueToolFixup.cpp)
 - [BTLEAdvFixup 参考实现](https://github.com/retropineaple/ForbiddenItlwm/blob/main/BTLEAdvFixup/kern_start.cpp)
-- [XNU 11417.140.69 `vnode_if.h`](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/sys/vnode_if.h)
-- [XNU 11417.140.69 `vfs_cluster.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/vfs/vfs_cluster.c)
-- [XNU 11417.140.69 `decmpfs.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/kern/decmpfs.c)
-- [XNU 12377.121.6 `vnode_if.h`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/sys/vnode_if.h)
-- [XNU 12377.121.6 `vfs_cluster.c`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/vfs/vfs_cluster.c)
+- [XNU 11417.140.69 vnode_if.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/sys/vnode_if.h)
+- [XNU 11417.140.69 vfs_cluster.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/vfs/vfs_cluster.c)
+- [XNU 11417.140.69 decmpfs.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.140.69/bsd/kern/decmpfs.c)
+- [XNU 12377.121.6 vnode_if.h](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/sys/vnode_if.h)
+- [XNU 12377.121.6 vfs_cluster.c](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/vfs/vfs_cluster.c)

@@ -91,15 +91,13 @@ jobs:
             BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj | head -1)
           test -n "$version"
           tag="v${version}-build.${GITHUB_RUN_NUMBER}"
-          zip="BlueToolFixupAPFSVerifyFixup-${version}-build.${GITHUB_RUN_NUMBER}.zip"
+          kext="BlueToolFixupAPFSVerifyFixup-${version}-build.${GITHUB_RUN_NUMBER}.kext"
           mkdir -p dist
-          ditto -c -k --keepParent \
-            Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext "dist/$zip"
-          (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
+          cp -R Build/Products/Release/BlueToolFixupAPFSVerifyFixup.kext "dist/$kext"
           {
             echo "VERSION=$version"
             echo "TAG=$tag"
-            echo "ZIP=$zip"
+            echo "KEXT=$kext"
             echo "RELEASE_TITLE=BlueToolFixupAPFSVerifyFixup v${version} build ${GITHUB_RUN_NUMBER}"
           } >> "$GITHUB_ENV"
 
@@ -123,21 +121,18 @@ jobs:
           - Supported systems: macOS 14 Sonoma through macOS 26 Tahoe (Darwin 23–25), 4 KiB pages
           - Bundle Identifier: \`com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup\`
           - Signature: ad-hoc signed by \`Scripts/build.sh\`
-          - Assets: ZIP archive and SHA-256 checksum
 
           > Research prototype. Test with a recoverable OpenCore EFI before production use.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/$ZIP" "dist/$ZIP.sha256" --clobber
+            gh release upload "$TAG" "dist/$KEXT" --clobber
             gh release edit "$TAG" \
               --title "$RELEASE_TITLE" \
-              --notes-file release-notes.md \
-              --prerelease
+              --notes-file release-notes.md
           else
-            gh release create "$TAG" "dist/$ZIP" "dist/$ZIP.sha256" \
+            gh release create "$TAG" "dist/$KEXT" \
               --title "$RELEASE_TITLE" \
               --notes-file release-notes.md \
-              --target "$GITHUB_SHA" \
-              --prerelease
+              --target "$GITHUB_SHA"
           fi

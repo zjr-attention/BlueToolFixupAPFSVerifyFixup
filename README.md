@@ -34,7 +34,7 @@ would have checked before `BlueToolFixup` patched them in memory.**
 | Bluetooth controller | Broadcom BCM20702A0, firmware v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.0 |
 
 ## How It Works
 

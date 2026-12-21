@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -47,19 +48,16 @@ jobs:
           fi
           IFS=. read -r major minor patch <<< "$current"
           new="${major}.${minor}.$(($patch + 1))"
-          echo "Version $current was already released; bumping patch version to $new."
-          git fetch origin main
-          git checkout -q -B main origin/main
-          # Apply the bump to this tree so the build below uses the new
-          # version, then commit it back to main.
+          echo "Version $current was already released; bumping patch version to $new for this build."
+          # Apply the bump only to this working tree. main is protected
+          # (changes via pull request + required status check), so the
+          # bump is persisted later by opening a PR from a branch.
           sed -i '' "s/MARKETING_VERSION = ${current};/MARKETING_VERSION = ${new};/g" \
             BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
-          git commit -q -m "ci: bump version to $new"
-          git push origin HEAD:main
-          echo "Bumped version to $new and pushed to main."
+          grep -q "MARKETING_VERSION = ${new};" BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
+          echo "BUMPED_FROM=${current}" >> "$GITHUB_ENV"
+          echo "BUMPED_TO=${new}" >> "$GITHUB_ENV"
+          echo "Bumped version to $new (working tree only; PR opened after build)."
 
       - name: Cache pinned dependencies
         uses: actions/cache@v4
@@ -71,6 +69,28 @@ jobs:
         env:
           BUILD_LOG: ${{ runner.temp }}/BlueToolFixupAPFSVerifyFixup-build.log
         run: ./Scripts/build.sh
+
+      - name: Open PR to persist version bump
+        if: env.BUMPED_TO != '' && env.BUMPED_TO != 'null'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch="ci/bump-v${BUMPED_TO}"
+          if gh pr list --head "$branch" --state open --json number --jq 'length' | grep -qx 0; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -q -B "$branch"
+            git add BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
+            git commit -q -m "ci: bump version to ${BUMPED_TO}"
+            git push -q origin "$branch"
+            gh pr create --title "ci: bump version to ${BUMPED_TO}" \
+              --body "Automated version bump from ${BUMPED_FROM} to ${BUMPED_TO} (already released as ${BUMPED_FROM})." \
+              --base main --head "$branch"
+          else
+            echo "Open PR for $branch already exists; skipping."
+          fi
 
       - name: Verify bundle metadata and signature
         shell: bash

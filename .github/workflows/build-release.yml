@@ -35,10 +35,13 @@ jobs:
           current=$(sed -nE 's/.*MARKETING_VERSION = ([^;]+);.*/\1/p' \
             BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj | head -1)
           test -n "$current"
-          latest_tag=$(gh release list --limit 20 --json tagName \
-            --jq '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-build\.' | head -1 || true)
-          echo "Current MARKETING_VERSION: $current; latest release tag: ${latest_tag:-<none>}"
-          if [ -z "$latest_tag" ] || [ "$latest_tag" != "v${current}-build."* ]; then
+          # Accept both the current tag format (vX.Y.Z) and the legacy
+          # format (vX.Y.Z-build.N) when detecting the released version.
+          latest_version=$(gh release list --limit 100 --json tagName \
+            --jq '.[].tagName' | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' \
+            | sort -V | tail -1 || true)
+          echo "Current MARKETING_VERSION: $current; latest released version: ${latest_version:-<none>}"
+          if [ -z "$latest_version" ] || [ "$latest_version" != "$current" ]; then
             echo "Version differs from the latest release; keeping $current."
             exit 0
           fi
@@ -47,6 +50,8 @@ jobs:
           echo "Version $current was already released; bumping patch version to $new."
           git fetch origin main
           git checkout -q -B main origin/main
+          # Apply the bump to this tree so the build below uses the new
+          # version, then commit it back to main.
           sed -i '' "s/MARKETING_VERSION = ${current};/MARKETING_VERSION = ${new};/g" \
             BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
           sed -i '' "s/MODULE_VERSION=${current},/MODULE_VERSION=${new},/g" \
@@ -92,20 +97,18 @@ jobs:
           version=$(sed -nE 's/.*MARKETING_VERSION = ([^;]+);.*/\1/p' \
             BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj | head -1)
           test -n "$version"
-          tag="v${version}-build.${GITHUB_RUN_NUMBER}"
+          tag="v${version}"
           mkdir -p dist
           for configuration in Release Debug; do
-            kext="BlueToolFixupAPFSVerifyFixup-${version}-build.${GITHUB_RUN_NUMBER}-${configuration}.kext"
-            mkdir -p "dist/staging/$configuration"
-            # .kext is a bundle directory; gh cannot upload directories, so archive it.
-            cp -R "Build/Products/$configuration/BlueToolFixupAPFSVerifyFixup.kext" "dist/staging/$configuration/$kext"
-            tar -czf "dist/${kext%.kext}.tar.gz" -C "dist/staging/$configuration" "$kext"
+            zip="BlueToolFixupAPFSVerifyFixup-${version}-${configuration}.zip"
+            # .kext is a bundle directory; gh cannot upload directories, so zip it.
+            (cd "Build/Products/$configuration" && ditto -c -k --keepParent \
+              BlueToolFixupAPFSVerifyFixup.kext "../../dist/$zip")
           done
-          find dist/staging -mindepth 1 -delete; rmdir dist/staging
           {
             echo "VERSION=$version"
             echo "TAG=$tag"
-            echo "RELEASE_TITLE=BlueToolFixupAPFSVerifyFixup v${version} build ${GITHUB_RUN_NUMBER}"
+            echo "RELEASE_TITLE=BlueToolFixupAPFSVerifyFixup v${version}"
           } >> "$GITHUB_ENV"
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -132,12 +135,12 @@ jobs:
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.tar.gz --clobber
+            gh release upload "$TAG" dist/*.zip --clobber
             gh release edit "$TAG" \
               --title "$RELEASE_TITLE" \
               --notes-file release-notes.md
           else
-            gh release create "$TAG" dist/*.tar.gz \
+            gh release create "$TAG" dist/*.zip \
               --title "$RELEASE_TITLE" \
               --notes-file release-notes.md \
               --target "$GITHUB_SHA"

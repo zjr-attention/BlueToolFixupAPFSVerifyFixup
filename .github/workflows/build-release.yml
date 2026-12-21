@@ -42,13 +42,22 @@ jobs:
             --jq '.[].tagName' | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' \
             | sort -V | tail -1 || true)
           echo "Current MARKETING_VERSION: $current; latest released version: ${latest_version:-<none>}"
-          if [ -z "$latest_version" ] || [ "$latest_version" != "$current" ]; then
-            echo "Version differs from the latest release; keeping $current."
+          # Bump whenever the tree version is not strictly newer than the
+          # latest release (equal, or manually rolled back below it).
+          # Otherwise a rollback PR would republish an existing tag.
+          if [ -z "$latest_version" ]; then
+            echo "No prior release; keeping $current."
             exit 0
           fi
-          IFS=. read -r major minor patch <<< "$current"
-          new="${major}.${minor}.$(($patch + 1))"
-          echo "Version $current was already released; bumping patch version to $new for this build."
+          if [ "$(printf '%s\n%s\n' "$current" "$latest_version" | sort -V | tail -1)" != "$current" ] || \
+             [ "$current" = "$latest_version" ]; then
+            IFS=. read -r major minor patch <<< "$latest_version"
+            new="${major}.${minor}.$(($patch + 1))"
+            echo "Tree version $current is not newer than latest release $latest_version; bumping patch version to $new for this build."
+          else
+            echo "Version $current is newer than latest release $latest_version; keeping $current."
+            exit 0
+          fi
           # Apply the bump only to this working tree. main is protected
           # (changes via pull request + required status check), so the
           # bump is persisted later by opening a PR from a branch.

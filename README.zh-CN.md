@@ -33,7 +33,7 @@
 | 蓝牙控制器 | Broadcom BCM20702A0，固件v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.0 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
 
 ## 工作原理
 

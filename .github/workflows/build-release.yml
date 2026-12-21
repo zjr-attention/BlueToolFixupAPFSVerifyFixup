@@ -54,8 +54,6 @@ jobs:
           # version, then commit it back to main.
           sed -i '' "s/MARKETING_VERSION = ${current};/MARKETING_VERSION = ${new};/g" \
             BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
-          sed -i '' "s/MODULE_VERSION=${current},/MODULE_VERSION=${new},/g" \
-            BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj

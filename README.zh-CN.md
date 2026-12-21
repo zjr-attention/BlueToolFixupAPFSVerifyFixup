@@ -6,9 +6,9 @@
 `/usr/sbin/bluetoothd` 与 `/usr/sbin/BlueTool` 代码页后引发的代码签名和 APFS
 完整性校验失败。
 
-**本项目不替代 `BlueToolFixup`，也不包含 `Intel HCI`、`BLE 广播` 或 USB 传输代码。
+本项目不替代 `BlueToolFixup`，也不包含 `Intel HCI`、`BLE 广播` 或 USB 传输代码。
 它不会伪造代码签名结果 或 `APFS 哈希`；目标是让原始校验器看到 `BlueToolFixup`
-修改内存代码页之前的原始字节。**
+修改内存代码页之前的原始字节。
 
 ## 项目概览
 

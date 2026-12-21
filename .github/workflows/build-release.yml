@@ -103,13 +103,14 @@ jobs:
             zip="BlueToolFixupAPFSVerifyFixup-${version}-${configuration}.zip"
             # .kext is a bundle directory; gh cannot upload directories, so zip it.
             (cd "Build/Products/$configuration" && ditto -c -k --keepParent \
-              BlueToolFixupAPFSVerifyFixup.kext "../../dist/$zip")
+              BlueToolFixupAPFSVerifyFixup.kext "$GITHUB_WORKSPACE/dist/$zip")
           done
           {
             echo "VERSION=$version"
             echo "TAG=$tag"
             echo "RELEASE_TITLE=BlueToolFixupAPFSVerifyFixup v${version}"
           } >> "$GITHUB_ENV"
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:

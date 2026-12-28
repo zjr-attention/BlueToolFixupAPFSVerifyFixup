@@ -180,8 +180,6 @@ jobs:
             echo "- Supported systems: macOS 14 Sonoma through macOS 26 Tahoe (Darwin 23–25), 4 KiB pages"
             echo "- Bundle Identifier: \`com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup\`"
             echo "- Signature: ad-hoc signed by \`Scripts/build.sh\`"
-            echo
-            echo "> Research prototype. Test with a recoverable OpenCore EFI before production use."
           } >> release-notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then

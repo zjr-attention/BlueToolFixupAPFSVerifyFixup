@@ -33,7 +33,7 @@
 | 蓝牙控制器 | Broadcom BCM20702A0，固件v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.0 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
 
 ## 工作原理
 
@@ -174,6 +174,7 @@ ioreg -l -w0 | grep -E '"BlueToolFixupAPFSVerify(APFSHook|CodeSignHook)"'
 | `IdentityMismatches` | 检测到的 vnode generation  或文件标识竞争次数 |
 | `CodeSignRevalidations` | 为重新校验恢复页面的次数 |
 | `CodeSignRestorations`、`CodeSignRestoreFailures` | 成功恢复与页面内容异常次数 |
+| `WatchdogEnabled` | kext 已启动时为 `1`；watchdog 守护进程轮询此属性 |
 
 查看全部属性：
 
@@ -217,6 +218,74 @@ ioreg -l -w0 | grep '"BlueToolFixupAPFSVerify'
 如果上述计数器没有增加，结果应判定为**无结论**，不能算通过：该轮测试没有证明
 某个跨补丁页的压缩校验块确实经过了修复后的重新校验。
 
+## bluetoothd 内存泄漏与守护进程
+
+### 问题原因
+
+在参考机（macOS 15.8.5、x86_64、Broadcom BCM20702A0 USB 蓝牙、固件
+v16654 c8192、`BlueToolFixup 2.7.2`）上，`bluetoothd` 运行 6 天后
+**Physical Footprint 达 945 MB**。`footprint -pid` 显示其中 941 MB 为
+950 个区的 Dirty `MALLOC_TINY` 脏页，而 RSS 仅 24.9 MiB（脏页在 swap
+中）；活动监视器显示端口数 207,373。该泄漏与 `BlueToolFixup` +
+`BrcmPatchRAM` 栈的同类报告一致：`bluetoothd` 轮询不存在的 Wi-Fi
+接口做 coex 协调，每天泄漏约 300 MB、端口数涨到十万量级。本插件只
+跟踪 4 个补丁页、不在 `bluetoothd` 中分配用户内存，泄漏在
+`BlueToolFixup` / `bluetoothd` 本身，不在本插件的 APFS 校验路径。
+
+coex 轮询是根据同类报告提出的推测；已测得的事实是页脚大小、
+`MALLOC_TINY` 脏页分布、RSS 很低和端口数。用 `killall bluetoothd`
+重启后页脚降至约 5 MB，但会断开所有已配对设备，因此手动重启只适合
+蓝牙空闲时。
+
+### 修复：守护进程 LaunchDaemon
+
+`Helper/watchdog-helper.m` 以 root 从 LaunchDaemon 运行，当且仅当
+以下条件全部满足时重启 `bluetoothd`（`killall bluetoothd`；launchd
+3 秒内自动拉起，页脚从 945 MB 降到约 5 MB）：
+
+- 物理页脚（非 RSS）严格大于 50 MiB（`51200` KiB），且间隔 30 秒
+  二次确认仍超过；
+- `system_profiler SPBluetoothDataType` 的 `Connected:` 段无设备。
+
+`footprint`、`vmmap`、`killall bluetoothd` 均需 root（`bluetoothd`
+以 root 运行）；单独用 `ps` 的 RSS 会漏判。
+
+### 生命周期
+
+只有一个 LaunchDaemon。kext 在 `apfsVerifyFixupStart()` 中置位
+标志，`publishDiagnostics()` 在 IORegistry 根发布
+`BlueToolFixupAPFSVerifyWatchdogEnabled = 1`。单个 watchdog 二进制
+（`Helper/watchdog-helper.m`，编译为 `/usr/local/bin/bluetoothd-watchdog`，
+以一个 `KeepAlive` LaunchDaemon 注册）每 30 秒用
+`IORegistryEntryCreateCFProperty` 读一次根属性：属性为 `1` 时运行
+`Helper/watchdog-helper.m` 的 `bluetoothd` 页脚检查；属性消失
+（kext 卸载，如重启未加载）时递增 miss 计数，连续 3 次后用
+`launchctl bootout` 自行卸载，驱动卸载后不残留守护进程。Lilu 的
+`kern_stop` 在已启动后返回 `KERN_FAILURE`，运行时无法卸载 kext，故用
+属性轮询代替。不需要 `IOUserClient`。
+
+注册一次（需 sudo；`launchctl bootstrap system` 立即注册，无需单独
+的 GUI 确认）。注册是幂等的：已加载时 `install` 只刷新文件、
+不重启服务：
+
+```sh
+./Scripts/install-bluetoothd-watchdog.sh install
+# 或：./Scripts/install-bluetoothd-watchdog.sh uninstall
+```
+
+需先构建新 kext 并通过 EFI 加载后，watchdog 才生效。
+
+### 验证
+
+```sh
+sh Tests/test_bluetoothd_watchdog.sh
+./Tests/run-host-tests.sh
+```
+
+守护进程测试用 `clang -framework Foundation -framework IOKit` 编译
+`Helper/watchdog-helper.m`，并在 kext 属性缺失时运行它，验证达到
+miss 阈值后自行 `bootout`。
+
 ## 限制与安全说明
 
 - 主机测试只验证可移植逻辑，不会模拟 XNU、APFS、`Lilu` 的实时 trampoline 生成、
@@ -247,8 +316,9 @@ ioreg -l -w0 | grep '"BlueToolFixupAPFSVerify'
 | `APFSVerifyArgs.hpp` | Sonoma/Sequoia/Tahoe vnop_verify 统一布局与运行期 ABI 选择 |
 | `APFSVerifyCompat.hpp`、`APFSVerifyHookPolicy.hpp` | 版本范围与入口路由策略 |
 | `APFSVerifyDiagnostics.hpp` | hook 状态与原子计数器 |
+| `Helper/watchdog-helper.m`、`LaunchDaemons/`、`Scripts/install-bluetoothd-watchdog.sh` | 单个 LaunchDaemon 守护进程：`BlueToolFixupAPFSVerifyWatchdogEnabled` 为 `1` 时运行 `bluetoothd` 页脚检查（超过 50 MiB 且无设备连接时自动重启）；连续 3 次检测不到 kext 后自行 `bootout` |
 | `Scripts/` | 依赖准备、构建和运行时验证 |
-| `Tests/` | 主机测试和 plist 元数据检查 |
+| `Tests/` | 主机测试、plist 元数据检查和守护进程测试 |
 
 ## 参考资料
 

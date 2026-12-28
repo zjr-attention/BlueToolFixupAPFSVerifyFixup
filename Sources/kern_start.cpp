@@ -19,6 +19,7 @@ static State gState {};
 static uint8_t *gPageScratch {};
 static thread_call_t gPublishCall {};
 static Diagnostics gDiagnostics {};
+static bool gWatchdogEnabled {};
 static mach_vm_address_t gOriginalCSValidate {};
 static mach_vm_address_t gOriginalAPFSVerify {};
 static mach_vm_address_t gEarlyAPFSVerify {};
@@ -137,6 +138,8 @@ static void publishDiagnostics(thread_call_param_t, thread_call_param_t) {
     root->setProperty("BlueToolFixupAPFSVerifyCodeSignRevalidations", __atomic_load_n(&gDiagnostics.codeSignRevalidations, __ATOMIC_RELAXED), 64);
     root->setProperty("BlueToolFixupAPFSVerifyCodeSignRestorations", __atomic_load_n(&gDiagnostics.codeSignRestorations, __ATOMIC_RELAXED), 64);
     root->setProperty("BlueToolFixupAPFSVerifyCodeSignRestoreFailures", __atomic_load_n(&gDiagnostics.codeSignRestoreFailures, __ATOMIC_RELAXED), 64);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogEnabled",
+        __atomic_load_n(&gWatchdogEnabled, __ATOMIC_RELAXED) ? 1U : 0U, 32);
 }
 
 static void updatePageCounters() {
@@ -459,6 +462,8 @@ void apfsVerifyFixupStart() {
 
     lilu.onPatcherLoadForce(patcherLoaded);
     lilu.onKextLoadForce(&gAPFSInfo, 1, apfsLoaded);
+    __atomic_store_n(&gWatchdogEnabled, true, __ATOMIC_RELEASE);
+    requestPublish();
 }
 
 static const char *bootargOff[] {"-apfsverifyoff"};

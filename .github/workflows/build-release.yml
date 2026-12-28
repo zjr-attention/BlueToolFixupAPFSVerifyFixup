@@ -152,15 +152,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          cat > release-notes.md <<EOF
+          # Extract the CHANGELOG section for this release's version
+          # (## [X.Y.Z] ... up to the next ## [ heading) from both the
+          # English and Chinese changelogs, English first, so the release
+          # notes come from the tag's version instead of a hardcoded body.
+          # Falls back to a minimal body when both sections are missing.
+          extract_section() {
+            awk -v ver="[$VERSION]" '
+            /^## / { in_section = (index($0, "## " ver) == 1) }
+            in_section { print }
+            ' "$1"
+          }
+          : > release-notes.md
+          extract_section CHANGELOG.md >> release-notes.md
+          extract_section CHANGELOG.zh-CN.md >> release-notes.md
+          if ! grep -q . release-notes.md; then
+            cat > release-notes.md <<EOF
           Automated x86_64 build from commit \`${GITHUB_SHA}\`.
-
-          - Supported systems: macOS 14 Sonoma through macOS 26 Tahoe (Darwin 23–25), 4 KiB pages
-          - Bundle Identifier: \`com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup\`
-          - Signature: ad-hoc signed by \`Scripts/build.sh\`
-
-          > Research prototype. Test with a recoverable OpenCore EFI before production use.
           EOF
+          fi
+          {
+            echo
+            echo "---"
+            echo
+            echo "Automated x86_64 build from commit \`${GITHUB_SHA}\`."
+            echo
+            echo "- Supported systems: macOS 14 Sonoma through macOS 26 Tahoe (Darwin 23–25), 4 KiB pages"
+            echo "- Bundle Identifier: \`com.github.zjr-attention.BlueToolFixupAPFSVerifyFixup\`"
+            echo "- Signature: ad-hoc signed by \`Scripts/build.sh\`"
+            echo
+            echo "> Research prototype. Test with a recoverable OpenCore EFI before production use."
+          } >> release-notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.zip --clobber

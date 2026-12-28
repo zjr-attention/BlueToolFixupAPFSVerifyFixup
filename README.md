@@ -34,7 +34,7 @@ would have checked before `BlueToolFixup` patched them in memory.**
 | Bluetooth controller | Broadcom BCM20702A0, firmware v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.0 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
 
 ## How It Works
 
@@ -185,6 +185,7 @@ All counters use the `BlueToolFixupAPFSVerify` prefix:
 | `IdentityMismatches` | Vnode-generation or identity races detected |
 | `CodeSignRevalidations` | Restored-page revalidation events |
 | `CodeSignRestorations`, `CodeSignRestoreFailures` | Successful and unexpected-content restore events |
+| `WatchdogEnabled` | `1` while the kext is started; the watchdog daemon polls this property |
 
 Inspect the complete set:
 
@@ -234,6 +235,84 @@ If those counters do not increase, the result is **inconclusive**, not a pass:
 the exercise did not demonstrate that a compressed verification block
 overlapping a tracked patched page was reverified.
 
+## bluetoothd Memory Leak And Watchdog
+
+### Root Cause
+
+On the reference machine (macOS 15.8.5, x86_64, Broadcom BCM20702A0 USB dongle,
+firmware v16654 c8192, `BlueToolFixup 2.7.2`), `bluetoothd` grows to a
+**Physical Footprint of 945 MB** after 6 days of uptime. `footprint -pid`
+shows 941 MB of it as Dirty `MALLOC_TINY` pages across 950 regions, while RSS
+stays at only 24.9 MiB because dirty pages sit in swap. Activity Monitor
+reported 207,373 ports. The leak matches reports for `BlueToolFixup` +
+`BrcmPatchRAM` stacks where `bluetoothd` polls a non-existent Wi-Fi interface
+for coex status, leaking roughly 300 MB per day and growing port counts into
+the hundreds of thousands. This kext only tracks 4 patched pages and does not
+allocate user memory in `bluetoothd`, so the leak is in `BlueToolFixup` /
+`bluetoothd` itself, not in the APFS verification path.
+
+The coex-polling explanation is a hypothesis from those reports; the measured
+facts are the footprint, the `MALLOC_TINY` dirty-page distribution, the low RSS,
+and the port count. Restarting `bluetoothd` with `killall bluetoothd` drops the
+footprint to about 5 MB, but it also disconnects every paired device, so a
+manual restart is only safe while Bluetooth is idle.
+
+### Fix: watchdog LaunchDaemon
+
+`Helper/watchdog-helper.m` runs as root from a LaunchDaemon and
+restarts `bluetoothd` (`killall bluetoothd`; launchd restarts it within
+3 seconds, dropping the footprint from 945 MB to about 5 MB) when **all** of
+these hold:
+
+- physical footprint (not RSS) is strictly greater than 50 MiB
+  (`51200` KiB), confirmed twice 30 seconds apart;
+- no device is connected, per `system_profiler SPBluetoothDataType`
+  `Connected:` section.
+
+`footprint`, `vmmap`, and `killall bluetoothd` all need root because
+`bluetoothd` runs as root; `ps` RSS alone would miss the leak.
+
+### Lifecycle
+
+There is exactly one LaunchDaemon. The kext sets the
+`BlueToolFixupAPFSVerifyWatchdogEnabled` flag in `apfsVerifyFixupStart()`
+and `publishDiagnostics()` publishes `= 1` on the IORegistry root. The
+single watchdog binary (`Helper/watchdog-helper.m`, built into
+`/usr/local/bin/bluetoothd-watchdog`, registered as one `KeepAlive`
+LaunchDaemon) every 30 seconds reads that root property with
+`IORegistryEntryCreateCFProperty` and, while it is `1`, runs the
+`bluetoothd` footprint check (in `Helper/watchdog-helper.m`); when the property
+is absent (kext unloaded, e.g. reboot without it) a miss counter is
+incremented and after 3 consecutive misses the daemon boots itself out
+with `launchctl bootout`, so no watchdog survives the driver. Lilu's
+`kern_stop` returns `KERN_FAILURE` once started, so a runtime kext unload
+is not possible and presence polling is used instead. No `IOUserClient`
+is needed.
+
+Register once (requires sudo; `launchctl bootstrap system` registers
+immediately, with no separate GUI confirmation). Registration is
+idempotent: if already loaded, `install` only refreshes the installed
+files and leaves the service running:
+
+```sh
+./Scripts/install-bluetoothd-watchdog.sh install
+# or: ./Scripts/install-bluetoothd-watchdog.sh uninstall
+```
+
+The watchdog becomes active only after the kext is rebuilt and loaded from
+EFI.
+
+### Verification
+
+```sh
+sh Tests/test_bluetoothd_watchdog.sh
+./Tests/run-host-tests.sh
+```
+
+The watchdog tests compile `Helper/watchdog-helper.m` with
+`clang -framework Foundation -framework IOKit` and smoke-run it with the
+kext property absent, expecting a self-`bootout` after the miss threshold.
+
 ## Limitations And Safety
 
 - Host tests validate portable logic only; they do not emulate XNU, APFS, `Lilu`'s
@@ -266,8 +345,9 @@ overlapping a tracked patched page was reverified.
 | `APFSVerifyArgs.hpp` | Canonical Sonoma/Sequoia/Tahoe vnop_verify layouts and runtime ABI selection |
 | `APFSVerifyCompat.hpp`, `APFSVerifyHookPolicy.hpp` | Version and entry-routing policy |
 | `APFSVerifyDiagnostics.hpp` | Hook status and atomic counters |
+| `Helper/watchdog-helper.m`, `LaunchDaemons/`, `Scripts/install-bluetoothd-watchdog.sh` | Single LaunchDaemon watchdog: while `BlueToolFixupAPFSVerifyWatchdogEnabled` is `1` it runs the `bluetoothd` footprint check (restart when > 50 MiB and no device connected); self-`bootout` after 3 consecutive kext-absent checks |
 | `Scripts/` | Dependency bootstrap, build, and runtime validation |
-| `Tests/` | Host tests and plist metadata checks |
+| `Tests/` | Host tests, plist metadata checks, and watchdog tests |
 
 ## References
 

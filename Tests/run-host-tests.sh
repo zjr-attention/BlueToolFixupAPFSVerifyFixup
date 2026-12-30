@@ -5,7 +5,7 @@ FLAGS="-std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-f
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TMPDIR_BASE=$(mktemp -d)
 trap 'rm -rf "$TMPDIR_BASE"' EXIT HUP INT TERM
-for test in test_pages test_kc_symbol test_abi test_runtime; do
+for test in test_pages test_kc_symbol test_abi test_runtime test_watchdog; do
     "$CXX" $FLAGS "$ROOT/Tests/$test.cpp" -o "$TMPDIR_BASE/$test"
     "$TMPDIR_BASE/$test"
 done

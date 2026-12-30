@@ -1,14 +1,25 @@
 #include "kern_start.hpp"
 
+#include "../APFSVerifyWatchdog.hpp"
 #include "../APFSVerifyCompat.hpp"
 
 #include <IOKit/IORegistryEntry.h>
-#include <sys/param.h>
-#include <sys/vnode.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <mach/mach_time.h>
 #include <mach/mach_types.h>
+#include <kern/clock.h>
 #include <kern/thread_call.h>
-#include <string.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/param.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
+#include <sys/vnode.h>
+#include <string.h>
 
 using namespace APFSVerify;
 
@@ -20,6 +31,29 @@ static uint8_t *gPageScratch {};
 static thread_call_t gPublishCall {};
 static Diagnostics gDiagnostics {};
 static bool gWatchdogEnabled {};
+static IOLock *gWatchdogLock {};
+static thread_call_t gWatchdogCall {};
+static kauth_listener_t gWatchdogExecListener {};
+static proc_t gWatchdogProcess {};
+static task_t gWatchdogTask {};
+static uint64_t gWatchdogGeneration {};
+static WatchdogPolicy gWatchdogPolicy {};
+static bool gWatchdogInitialized {};
+static uint32_t gWatchdogState {};
+static uint32_t gWatchdogConnectionState {};
+static uint32_t gWatchdogActiveDevices {};
+static uint32_t gWatchdogIgnoredDevices {};
+static uint32_t gWatchdogUnknownDevices {};
+static uint64_t gWatchdogFootprintBytes {};
+static uint64_t gWatchdogRestarts {};
+
+using WatchdogProcTask = task_t (*)(proc_t);
+using WatchdogTaskFootprint = uint64_t (*)(task_t);
+using WatchdogProcessSignal = void (*)(proc_t, int);
+
+static WatchdogProcTask gWatchdogProcTask {};
+static WatchdogTaskFootprint gWatchdogTaskFootprint {};
+static WatchdogProcessSignal gWatchdogProcessSignal {};
 static mach_vm_address_t gOriginalCSValidate {};
 static mach_vm_address_t gOriginalAPFSVerify {};
 static mach_vm_address_t gEarlyAPFSVerify {};
@@ -140,6 +174,367 @@ static void publishDiagnostics(thread_call_param_t, thread_call_param_t) {
     root->setProperty("BlueToolFixupAPFSVerifyCodeSignRestoreFailures", __atomic_load_n(&gDiagnostics.codeSignRestoreFailures, __ATOMIC_RELAXED), 64);
     root->setProperty("BlueToolFixupAPFSVerifyWatchdogEnabled",
         __atomic_load_n(&gWatchdogEnabled, __ATOMIC_RELAXED) ? 1U : 0U, 32);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogState",
+        __atomic_load_n(&gWatchdogState, __ATOMIC_RELAXED), 32);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogConnectionState",
+        __atomic_load_n(&gWatchdogConnectionState, __ATOMIC_RELAXED), 32);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogActiveDevices",
+        __atomic_load_n(&gWatchdogActiveDevices, __ATOMIC_RELAXED), 32);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogIgnoredDevices",
+        __atomic_load_n(&gWatchdogIgnoredDevices, __ATOMIC_RELAXED), 32);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogUnknownDevices",
+        __atomic_load_n(&gWatchdogUnknownDevices, __ATOMIC_RELAXED), 32);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogBluetoothDKB",
+        __atomic_load_n(&gWatchdogFootprintBytes, __ATOMIC_RELAXED) >> 10, 64);
+    root->setProperty("BlueToolFixupAPFSVerifyWatchdogRestarts",
+        __atomic_load_n(&gWatchdogRestarts, __ATOMIC_RELAXED), 64);
+}
+
+enum : uint32_t {
+    kWatchdogStateDisabled = 0,
+    kWatchdogStateWaitingForProcess = 1,
+    kWatchdogStateMonitoring = 2,
+    kWatchdogStateHighFootprint = 3,
+    kWatchdogStateBlockedByConnectedDevice = 4,
+    kWatchdogStateBlockedByUnknownState = 5,
+    kWatchdogStateRestartRequested = 6,
+    kWatchdogStateUnsupported = 7,
+};
+
+struct WatchdogProcessSample {
+    bool alive {};
+    bool footprintKnown {};
+    uint64_t generation {};
+    uint64_t footprintBytes {};
+};
+
+struct WatchdogConnectionSnapshot {
+    WatchdogConnectionState state {WatchdogConnectionState::Unknown};
+    uint32_t active {};
+    uint32_t ignored {};
+    uint32_t unknown {};
+};
+
+static bool watchdogPathMatches(const char *path) {
+    return path &&
+        (strcmp(path, "/usr/sbin/bluetoothd") == 0 ||
+         strcmp(path, "/private/usr/sbin/bluetoothd") == 0);
+}
+
+static int watchdogExecCallback(kauth_cred_t, void *, kauth_action_t action,
+                                uintptr_t arg0, uintptr_t,
+                                uintptr_t, uintptr_t) {
+    if (action != KAUTH_FILEOP_EXEC || !gWatchdogLock)
+        return 0;
+
+    // XNU's current fileop ABI passes the executable vnode in arg0 and zero
+    // in arg1 despite the historical header comment mentioning a path. Resolve
+    // the vnode directly so no caller-supplied pointer is dereferenced.
+    vnode_t vnode = reinterpret_cast<vnode_t>(arg0);
+    char pathBuffer[PATH_MAX] {};
+    int pathLength = sizeof(pathBuffer);
+    if (!vnode || vn_getpath(vnode, pathBuffer, &pathLength) != 0 ||
+        !watchdogPathMatches(pathBuffer))
+        return 0;
+
+    proc_t process = proc_self();
+    if (!process)
+        return 0;
+    task_t task = gWatchdogProcTask(process);
+    if (!task) {
+        (void)proc_rele(process);
+        return 0;
+    }
+    task_reference(task);
+
+    IOLockLock(gWatchdogLock);
+    proc_t previous = gWatchdogProcess;
+    task_t previousTask = gWatchdogTask;
+    gWatchdogProcess = process;
+    gWatchdogTask = task;
+    if (++gWatchdogGeneration == 0)
+        ++gWatchdogGeneration;
+    IOLockUnlock(gWatchdogLock);
+
+    if (previousTask)
+        task_deallocate(previousTask);
+    if (previous)
+        (void)proc_rele(previous);
+    requestPublish();
+    return 0;
+}
+
+static WatchdogProcessSample sampleWatchdogProcess() {
+    WatchdogProcessSample sample {};
+    proc_t released = nullptr;
+    task_t releasedTask = nullptr;
+
+    IOLockLock(gWatchdogLock);
+    if (gWatchdogProcess && proc_exiting(gWatchdogProcess)) {
+        released = gWatchdogProcess;
+        releasedTask = gWatchdogTask;
+        gWatchdogProcess = nullptr;
+        gWatchdogTask = nullptr;
+    }
+    if (gWatchdogProcess && gWatchdogTask) {
+        sample.alive = true;
+        sample.generation = gWatchdogGeneration;
+        const uint64_t footprint = gWatchdogTaskFootprint(gWatchdogTask);
+        // A footprint beyond one pebibyte means the private ABI returned
+        // an unexpected value. Leave it unknown rather than acting on it.
+        if (footprint <= (1ULL << 50)) {
+            sample.footprintKnown = true;
+            sample.footprintBytes = footprint;
+        }
+    }
+    IOLockUnlock(gWatchdogLock);
+
+    if (released)
+        (void)proc_rele(released);
+    if (releasedTask)
+        task_deallocate(releasedTask);
+    return sample;
+}
+
+static bool watchdogNumberEqualsZero(IOService *service, const char *key) {
+    OSNumber *number = OSDynamicCast(OSNumber, service->getProperty(key));
+    return number && number->unsigned64BitValue() == 0;
+}
+
+static WatchdogConnectionSnapshot queryWatchdogConnections() {
+    WatchdogConnectionSnapshot snapshot {};
+    OSDictionary *matching = IOService::serviceMatching("IOBluetoothDevice");
+    if (!matching)
+        return snapshot;
+
+    OSIterator *iterator = IOService::getMatchingServices(matching);
+    matching->release();
+    if (!iterator)
+        return snapshot;
+
+    while (OSObject *object = iterator->getNextObject()) {
+        IOService *service = OSDynamicCast(IOService, object);
+        if (!service) {
+            ++snapshot.unknown;
+            continue;
+        }
+
+        BluetoothRegistryDeviceFacts facts {};
+        facts.hasConnectionHandle =
+            OSDynamicCast(OSNumber, service->getProperty("ConnectionHandle")) != nullptr;
+        OSString *name = OSDynamicCast(OSString, service->getProperty("BTTTYName"));
+        facts.hasBTTTYName = name != nullptr;
+        OSString *type = OSDynamicCast(OSString, service->getProperty("DeviceType"));
+        facts.serialDeviceType = type && type->isEqualTo("Serial");
+        facts.zeroClassOfDevice = watchdogNumberEqualsZero(service, "ClassOfDevice");
+        facts.zeroMaxACLPacketSize =
+            watchdogNumberEqualsZero(service, "MaxACLPacketSize");
+
+        switch (classifyBluetoothRegistryDevice(facts)) {
+            case BluetoothRegistryDeviceKind::InternalPseudoSerial:
+                ++snapshot.ignored;
+                break;
+            case BluetoothRegistryDeviceKind::ActiveConnection:
+                ++snapshot.active;
+                break;
+            case BluetoothRegistryDeviceKind::Unknown:
+            default:
+                ++snapshot.unknown;
+                break;
+        }
+    }
+
+    const bool complete = iterator->isValid();
+    iterator->release();
+    if (!complete || snapshot.unknown) {
+        snapshot.state = WatchdogConnectionState::Unknown;
+    } else if (snapshot.active) {
+        snapshot.state = WatchdogConnectionState::Connected;
+    } else {
+        snapshot.state = WatchdogConnectionState::None;
+    }
+    return snapshot;
+}
+
+static void storeWatchdogConnectionDiagnostics(
+    const WatchdogConnectionSnapshot &snapshot) {
+    __atomic_store_n(&gWatchdogConnectionState,
+        static_cast<uint32_t>(snapshot.state), __ATOMIC_RELAXED);
+    __atomic_store_n(&gWatchdogActiveDevices, snapshot.active, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWatchdogIgnoredDevices, snapshot.ignored, __ATOMIC_RELAXED);
+    __atomic_store_n(&gWatchdogUnknownDevices, snapshot.unknown, __ATOMIC_RELAXED);
+}
+
+static bool signalWatchdogProcess(uint64_t generation) {
+    bool signalled = false;
+    IOLockLock(gWatchdogLock);
+    if (gWatchdogProcess && gWatchdogGeneration == generation &&
+        !proc_exiting(gWatchdogProcess)) {
+        gWatchdogProcessSignal(gWatchdogProcess, SIGKILL);
+        signalled = true;
+    }
+    IOLockUnlock(gWatchdogLock);
+    return signalled;
+}
+
+static void evaluateKernelWatchdog() {
+    const WatchdogConfig config {};
+    const WatchdogProcessSample sample = sampleWatchdogProcess();
+    WatchdogConnectionSnapshot connections = queryWatchdogConnections();
+
+    __atomic_store_n(&gWatchdogFootprintBytes,
+        sample.footprintKnown ? sample.footprintBytes : 0, __ATOMIC_RELAXED);
+    storeWatchdogConnectionDiagnostics(connections);
+
+    WatchdogObservation observation {};
+    observation.generation = sample.generation;
+    observation.processAlive = sample.alive;
+    observation.footprintKnown = sample.footprintKnown;
+    observation.footprintBytes = sample.footprintBytes;
+    observation.connections = connections.state;
+    const WatchdogAction action = gWatchdogPolicy.observe(config, observation);
+
+    uint32_t state = kWatchdogStateMonitoring;
+    if (!sample.alive) {
+        state = kWatchdogStateWaitingForProcess;
+    } else if (!sample.footprintKnown) {
+        state = kWatchdogStateBlockedByUnknownState;
+    } else if (action == WatchdogAction::RestartBluetoothD) {
+        // Re-check immediately before signalling to narrow the disconnect /
+        // connect race. A changed answer leaves the process alive and feeds
+        // the new state back into the policy to clear its confirmation.
+        connections = queryWatchdogConnections();
+        storeWatchdogConnectionDiagnostics(connections);
+        if (connections.state != WatchdogConnectionState::None) {
+            observation.connections = connections.state;
+            (void)gWatchdogPolicy.observe(config, observation);
+            state = connections.state == WatchdogConnectionState::Connected
+                ? kWatchdogStateBlockedByConnectedDevice
+                : kWatchdogStateBlockedByUnknownState;
+        } else if (!signalWatchdogProcess(sample.generation)) {
+            state = kWatchdogStateMonitoring;
+        } else {
+            gWatchdogPolicy.markRestartedCurrentProcess();
+            incrementSaturatedAtomic(gWatchdogRestarts);
+            state = kWatchdogStateRestartRequested;
+            SYSLOG(MODULE_SHORT,
+                "watchdog restarted bluetoothd after footprint %llu KiB > %llu KiB",
+                sample.footprintBytes >> 10,
+                config.thresholdBytes >> 10);
+        }
+    } else if (sample.footprintBytes > config.thresholdBytes &&
+               connections.state == WatchdogConnectionState::Connected) {
+        state = kWatchdogStateBlockedByConnectedDevice;
+    } else if (sample.footprintBytes > config.thresholdBytes &&
+               connections.state == WatchdogConnectionState::Unknown) {
+        state = kWatchdogStateBlockedByUnknownState;
+    } else if (gWatchdogPolicy.consecutiveHighSamples()) {
+        state = kWatchdogStateHighFootprint;
+    }
+
+    __atomic_store_n(&gWatchdogState, state, __ATOMIC_RELAXED);
+    requestPublish();
+}
+
+static void watchdogPoll(thread_call_param_t, thread_call_param_t) {
+    if (!__atomic_load_n(&gWatchdogEnabled, __ATOMIC_ACQUIRE))
+        return;
+
+    evaluateKernelWatchdog();
+
+    uint64_t interval = 0;
+    clock_interval_to_absolutetime_interval(kWatchdogIntervalSeconds,
+                                            1000000000U, &interval);
+    thread_call_enter_delayed(gWatchdogCall, mach_absolute_time() + interval);
+}
+
+static bool plausibleKernelFunction(mach_vm_address_t address) {
+    return address >= 0xffffff8000000000ULL;
+}
+
+static void disableUnsupportedWatchdog(const char *reason) {
+    __atomic_store_n(&gWatchdogEnabled, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWatchdogState, kWatchdogStateUnsupported, __ATOMIC_RELAXED);
+    SYSLOG(MODULE_SHORT,
+        "watchdog disabled safely: %s; no bluetoothd process will be signalled",
+        reason);
+    requestPublish();
+}
+
+static void initializeKernelWatchdog(KernelPatcher &patcher) {
+    if (__atomic_exchange_n(&gWatchdogInitialized, true, __ATOMIC_ACQ_REL))
+        return;
+
+    if (!withinSupportedKernelRange(static_cast<uint32_t>(getKernelVersion()))) {
+        disableUnsupportedWatchdog("kernel version is outside the tested range");
+        return;
+    }
+
+    auto resolve = [&patcher](const char *name) {
+        mach_vm_address_t address =
+            patcher.solveSymbol(KernelPatcher::KernelID, name);
+        patcher.clearError();
+        return plausibleKernelFunction(address) ? address : 0;
+    };
+    const mach_vm_address_t procTask = resolve("_proc_task");
+    const mach_vm_address_t footprint = resolve("_get_task_phys_footprint");
+    const mach_vm_address_t processSignal = resolve("_psignal");
+    if (!procTask || !footprint || !processSignal) {
+        disableUnsupportedWatchdog(
+            "required private kernel symbols are unavailable or invalid");
+        return;
+    }
+
+    gWatchdogProcTask = reinterpret_cast<WatchdogProcTask>(procTask);
+    gWatchdogTaskFootprint = reinterpret_cast<WatchdogTaskFootprint>(footprint);
+    gWatchdogProcessSignal = reinterpret_cast<WatchdogProcessSignal>(processSignal);
+
+    gWatchdogLock = IOLockAlloc();
+    gWatchdogCall = thread_call_allocate_with_priority(
+        watchdogPoll, nullptr, THREAD_CALL_PRIORITY_LOW);
+    if (!gWatchdogLock || !gWatchdogCall) {
+        if (gWatchdogCall) {
+            (void)thread_call_free(gWatchdogCall);
+            gWatchdogCall = nullptr;
+        }
+        if (gWatchdogLock) {
+            IOLockFree(gWatchdogLock);
+            gWatchdogLock = nullptr;
+        }
+        gWatchdogProcTask = nullptr;
+        gWatchdogTaskFootprint = nullptr;
+        gWatchdogProcessSignal = nullptr;
+        disableUnsupportedWatchdog("watchdog allocation failed");
+        return;
+    }
+
+    gWatchdogExecListener =
+        kauth_listen_scope(KAUTH_SCOPE_FILEOP, watchdogExecCallback, nullptr);
+    if (!gWatchdogExecListener) {
+        (void)thread_call_free(gWatchdogCall);
+        gWatchdogCall = nullptr;
+        IOLockFree(gWatchdogLock);
+        gWatchdogLock = nullptr;
+        gWatchdogProcTask = nullptr;
+        gWatchdogTaskFootprint = nullptr;
+        gWatchdogProcessSignal = nullptr;
+        disableUnsupportedWatchdog("exec tracking listener registration failed");
+        return;
+    }
+
+    __atomic_store_n(&gWatchdogState, kWatchdogStateWaitingForProcess,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&gWatchdogEnabled, true, __ATOMIC_RELEASE);
+    DBGLOG(MODULE_SHORT,
+        "kernel watchdog enabled: threshold=%llu KiB interval=%u s confirmations=%u",
+        kWatchdogThresholdBytes >> 10, kWatchdogIntervalSeconds,
+        kWatchdogConfirmations);
+    requestPublish();
+
+    uint64_t interval = 0;
+    clock_interval_to_absolutetime_interval(kWatchdogIntervalSeconds,
+                                            1000000000U, &interval);
+    thread_call_enter_delayed(gWatchdogCall, mach_absolute_time() + interval);
 }
 
 static void updatePageCounters() {
@@ -275,6 +670,8 @@ static void installAPFSVerifyHook(KernelPatcher &patcher, size_t index,
                                   mach_vm_address_t address, size_t size);
 
 static void patcherLoaded(void *, KernelPatcher &patcher) {
+    initializeKernelWatchdog(patcher);
+
     // The Boot KC symbol table can be jettisoned shortly after this callback.
     findEarlyAPFSVerify();
 
@@ -462,7 +859,6 @@ void apfsVerifyFixupStart() {
 
     lilu.onPatcherLoadForce(patcherLoaded);
     lilu.onKextLoadForce(&gAPFSInfo, 1, apfsLoaded);
-    __atomic_store_n(&gWatchdogEnabled, true, __ATOMIC_RELEASE);
     requestPublish();
 }
 

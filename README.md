@@ -185,7 +185,12 @@ All counters use the `BlueToolFixupAPFSVerify` prefix:
 | `IdentityMismatches` | Vnode-generation or identity races detected |
 | `CodeSignRevalidations` | Restored-page revalidation events |
 | `CodeSignRestorations`, `CodeSignRestoreFailures` | Successful and unexpected-content restore events |
-| `WatchdogEnabled` | `1` while the kext is started; the watchdog daemon polls this property |
+| `WatchdogEnabled` | `1` when the in-kext watchdog initialized successfully |
+| `WatchdogState` | Runtime state: 0 disabled, 1 waiting for `bluetoothd`, 2 monitoring, 3 high footprint, 4 blocked by a connected device, 5 blocked by unknown state, 6 restart requested, 7 unsupported |
+| `WatchdogConnectionState` | Active-device query result: 0 unknown, 1 none, 2 connected |
+| `WatchdogActiveDevices`, `WatchdogIgnoredDevices`, `WatchdogUnknownDevices` | Recognized active `IOBluetoothDevice` nodes, filtered internal pseudo-serial nodes, and unrecognized nodes |
+| `WatchdogBluetoothDKB` | Latest `bluetoothd` physical footprint in KiB |
+| `WatchdogRestarts` | Number of `SIGKILL` requests issued for an over-threshold idle process |
 
 Inspect the complete set:
 
@@ -257,61 +262,69 @@ and the port count. Restarting `bluetoothd` with `killall bluetoothd` drops the
 footprint to about 5 MB, but it also disconnects every paired device, so a
 manual restart is only safe while Bluetooth is idle.
 
-### Fix: watchdog LaunchDaemon
+### Fix: in-kext watchdog
 
-`Helper/watchdog-helper.m` runs as root from a LaunchDaemon and
-restarts `bluetoothd` (`killall bluetoothd`; launchd restarts it within
-3 seconds, dropping the footprint from 945 MB to about 5 MB) when **all** of
-these hold:
+There is no LaunchDaemon and no installation step. The kext tracks the
+`bluetoothd` process through a `KAUTH_FILEOP_EXEC` listener and holds
+references to that process and task so a later PID reuse cannot redirect
+a signal. Every 30 seconds it reads the task's physical footprint through
+dynamically resolved XNU symbols. When **all** of these hold, it sends
+`SIGKILL` to the tracked process and launchd restarts `com.apple.bluetoothd`
+through its existing `KeepAlive` job:
 
 - physical footprint (not RSS) is strictly greater than 50 MiB
-  (`51200` KiB), confirmed twice 30 seconds apart;
-- no device is connected, per `system_profiler SPBluetoothDataType`
-  `Connected:` section.
+  (`51200` KiB), confirmed by two consecutive samples 30 seconds apart;
+- IORegistry enumeration is complete and contains no active
+  `IOBluetoothDevice` node;
+- the only ignored node is the exact internal incoming-serial pseudo-device
+  signature (`BTTTYName`, `DeviceType = Serial`, zero `ClassOfDevice`, zero
+  `MaxACLPacketSize`). A partial or unfamiliar signature is treated as
+  unknown, not as idle.
 
-`footprint`, `vmmap`, and `killall bluetoothd` all need root because
-`bluetoothd` runs as root; `ps` RSS alone would miss the leak.
+The connection guard is re-queried immediately before signalling. `Unknown`
+can mean an iterator failure, an unrecognized `IOBluetoothDevice` shape, a
+missing property, or an unavailable footprint. Any unknown state blocks the
+restart and clears the high-footprint confirmation sequence.
 
-### Lifecycle
+### Private ABI fallback
 
-There is exactly one LaunchDaemon. The kext sets the
-`BlueToolFixupAPFSVerifyWatchdogEnabled` flag in `apfsVerifyFixupStart()`
-and `publishDiagnostics()` publishes `= 1` on the IORegistry root. The
-single watchdog binary (`Helper/watchdog-helper.m`, built into
-`/usr/local/bin/bluetoothd-watchdog`, registered as one `KeepAlive`
-LaunchDaemon) every 30 seconds reads that root property with
-`IORegistryEntryCreateCFProperty` and, while it is `1`, runs the
-`bluetoothd` footprint check (in `Helper/watchdog-helper.m`); when the property
-is absent (kext unloaded, e.g. reboot without it) a miss counter is
-incremented and after 3 consecutive misses the daemon boots itself out
-with `launchctl bootout`, so no watchdog survives the driver. Lilu's
-`kern_stop` returns `KERN_FAILURE` once started, so a runtime kext unload
-is not possible and presence polling is used instead. No `IOUserClient`
-is needed.
+The complete interface inventory, failure matrix, diagnostics, and
+new-macOS porting checklist are in the
+[Unstable ABI compatibility guide](docs/UNSTABLE_ABI_COMPATIBILITY.md)
+(Chinese).
 
-Register once (requires sudo; `launchctl bootstrap system` registers
-immediately, with no separate GUI confirmation). Registration is
-idempotent: if already loaded, `install` only refreshes the installed
-files and leaves the service running:
+`proc_task`, `get_task_phys_footprint`, and `psignal` are private XNU
+symbols, so the kext resolves them at runtime rather than linking them
+statically. The watchdog is enabled only on the declared Darwin 23–25 range
+and only when all three symbols resolve to plausible kernel addresses.
+Allocation failures, a missing symbol, an invalid symbol address, an
+out-of-range footprint value, a failed task reference, or an incomplete
+IORegistry walk disable or block only the watchdog; the APFS/page workaround
+continues normally and no weak fallback path sends a signal.
+
+Inspect the watchdog without reading kernel logs:
 
 ```sh
-./Scripts/install-bluetoothd-watchdog.sh install
-# or: ./Scripts/install-bluetoothd-watchdog.sh uninstall
+ioreg -l -w0 | grep -E 'BlueToolFixupAPFSVerifyWatchdog|BlueToolFixupAPFSVerifyWatchdogBluetoothDKB'
 ```
 
-The watchdog becomes active only after the kext is rebuilt and loaded from
-EFI.
+`WatchdogEnabled = 1` and `WatchdogState = 2` mean normal monitoring is
+active; use `WatchdogConnectionState` for the current connection-guard
+result. `WatchdogState = 7` means private symbols or another required
+facility were unavailable and the watchdog safely disabled itself.
 
 ### Verification
 
 ```sh
-sh Tests/test_bluetoothd_watchdog.sh
 ./Tests/run-host-tests.sh
 ```
 
-The watchdog tests compile `Helper/watchdog-helper.m` with
-`clang -framework Foundation -framework IOKit` and smoke-run it with the
-kext property absent, expecting a self-`bootout` after the miss threshold.
+The host tests cover the confirmation policy, pseudo-serial filtering,
+unknown-state fail-closed behavior, and one-signal-per-process-generation
+rule. They do not execute XNU private symbols or an actual Bluetooth link.
+Before relying on automatic restart on every target OS, verify active
+A2DP/HFP, classic HID, and BLE connections on macOS 14, 15, and 26 and
+confirm that `WatchdogActiveDevices` is non-zero in each state.
 
 ## Limitations And Safety
 
@@ -330,12 +343,16 @@ kext property absent, expecting a self-`bootout` after the miss threshold.
   a conservative resource limit, not an asserted APFS maximum.
 - The page table, private-buffer path, and hook lifecycle are implemented for
   x86_64 with 4 KiB pages only.
+- The watchdog relies on undocumented XNU process symbols and
+  `IOBluetoothFamily`'s IORegistry shape. Availability and semantics must be
+  checked on every supported macOS major release; missing or unfamiliar data
+  disables automatic restart rather than guessing.
 
 ## Project Layout
 
 | Path | Role |
 | --- | --- |
-| `Sources/kern_start.cpp` | XNU/`Lilu` adapter, hook installation, IORegistry diagnostics |
+| `Sources/kern_start.cpp` | XNU/`Lilu` adapter, hook installation, IORegistry diagnostics, and in-kext watchdog |
 | `Sources/kmod_info.cpp` | Explicit kext entry wiring and kmod_info metadata |
 | `APFSVerifyPages.hpp` | Page snapshots, identity handling, overlap restoration |
 | `APFSVerifyPageCapture.hpp` | `_cs_validate_page` state transitions |
@@ -345,7 +362,8 @@ kext property absent, expecting a self-`bootout` after the miss threshold.
 | `APFSVerifyArgs.hpp` | Canonical Sonoma/Sequoia/Tahoe vnop_verify layouts and runtime ABI selection |
 | `APFSVerifyCompat.hpp`, `APFSVerifyHookPolicy.hpp` | Version and entry-routing policy |
 | `APFSVerifyDiagnostics.hpp` | Hook status and atomic counters |
-| `Helper/watchdog-helper.m`, `LaunchDaemons/`, `Scripts/install-bluetoothd-watchdog.sh` | Single LaunchDaemon watchdog: while `BlueToolFixupAPFSVerifyWatchdogEnabled` is `1` it runs the `bluetoothd` footprint check (restart when > 50 MiB and no device connected); self-`bootout` after 3 consecutive kext-absent checks |
+| `APFSVerifyWatchdog.hpp` | Host-tested watchdog confirmation policy and conservative `IOBluetoothDevice` classification |
+| `docs/UNSTABLE_ABI_COMPATIBILITY.md` | Compatibility rules, fail-closed behavior, diagnostics, and porting checklist for every unstable interface |
 | `Scripts/` | Dependency bootstrap, build, and runtime validation |
 | `Tests/` | Host tests, plist metadata checks, and watchdog tests |
 

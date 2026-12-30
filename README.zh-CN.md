@@ -257,15 +257,20 @@ coex 轮询是根据同类报告提出的推测；已测得的事实是页脚大
 ### 修复：kext 内 watchdog
 
 不再需要 LaunchDaemon 或安装步骤。kext 通过 `KAUTH_FILEOP_EXEC`
-监听器定位 `bluetoothd`。exec 上下文回调只使用 XNU 已提供的路径，
-不分配内存、不做 I/O，只原子记录 PID/generation token；进程查找和
-task 引用都在 watchdog 线程中完成，绝不在 `exec` 内执行。每 30 分钟通过
-动态解析的 XNU 符号读取 task 物理页脚。以下条件全部成立时，kext 只向已跟踪进程发送
+监听器定位 `bluetoothd`。Watchdog 不在 Lilu 的早期 `patcherLoaded`
+回调中初始化，而是在 `IOBluetoothFamily` 加载回调中解析私有符号，并只分配
+一个低优先级延迟 bootstrap call。经过 120 秒宽限期后，bootstrap worker 才注册
+KAUTH 并分配周期 worker；APFS Hook 不等待 KAUTH 注册或周期 worker 分配。
+exec 上下文回调只使用 XNU 已提供的路径，不分配内存、不做 I/O，只原子记录
+PID/generation token；进程查找和 task 引用都在 watchdog 线程中完成，绝不在
+`exec` 内执行。KAUTH 注册后，worker 还会扫描一次现有进程，避免因延迟注册
+漏掉已经运行的 `bluetoothd`。首次扫描后立即采样，之后每 5 分钟通过动态解析
+的 XNU 符号读取 task 物理页脚。以下条件全部成立时，kext 只向已跟踪进程发送
 `SIGKILL`，由现有 `com.apple.bluetoothd` `KeepAlive` 任务交给 launchd
 拉起：
 
 - 物理页脚（非 RSS）严格大于 50 MiB（`51200` KiB），且连续两次样本
-  均超过阈值，采样间隔 30 分钟；
+  均超过阈值，采样间隔 5 分钟；
 - IORegistry 枚举完整，并且没有活动的 `IOBluetoothDevice` 节点；
 - 唯一允许忽略的节点必须完全匹配内部 incoming-serial 伪设备特征
   （同时具有 `BTTTYName`、`DeviceType = Serial`、`ClassOfDevice = 0`、
@@ -281,12 +286,16 @@ task 引用都在 watchdog 线程中完成，绝不在 `exec` 内执行。每 30
 所有不稳定接口的清单、失败矩阵、诊断方式和新版 macOS 移植检查表见
 [《不稳定 ABI 兼容性说明》](docs/UNSTABLE_ABI_COMPATIBILITY.md)。
 
-`proc_task`、`get_task_phys_footprint` 和 `psignal` 是 XNU 私有符号，
-因此 kext 在运行期解析，而不是链接时形成静态依赖。watchdog 只在声明的
-Darwin 23–25 范围内启用，并且只有三个符号都解析为可信内核地址时才启动。
-分配失败、符号缺失、符号地址异常、页脚值超出合理范围、取得 task 引用
-失败或 IORegistry 遍历不完整时，只会禁用或阻塞 watchdog；APFS 页面
-规避继续正常工作，不会退回到可能误杀进程的弱信号路径。
+`proc_task`、`get_task_phys_footprint`、`psignal` 和 `proc_iterate` 是 XNU
+私有符号，因此 kext 在 Bluetooth kext 加载回调中运行期解析，而不是链接时
+形成静态依赖。watchdog 只在声明的 Darwin 23–25 范围内启用，并且只有四个
+符号都解析为可信内核地址时才启动。`proc_iterate` 用于补捉监听器注册前已经
+运行的 `bluetoothd`；初始扫描只在 token 为空时写入，不能覆盖并发到达的更新
+EXEC 事件。任何符号缺失都会禁用 watchdog，不影响 APFS hook。若 Bluetooth kext 回调
+一直没有到达，Watchdog 保持延迟状态；bootstrap/worker 分配失败、符号缺失、
+符号地址异常、页脚值超出合理范围、取得 task 引用失败或 IORegistry 遍历
+不完整时，只会禁用或阻塞 watchdog；APFS 页面规避继续正常工作，不会退回到
+可能误杀进程的弱信号路径。
 
 无需查看内核日志即可检查 watchdog：
 
@@ -296,7 +305,8 @@ ioreg -l -w0 | grep -E 'BlueToolFixupAPFSVerifyWatchdog|BlueToolFixupAPFSVerifyW
 
 `WatchdogEnabled = 1` 且 `WatchdogState = 2` 表示 kext 正在正常监控；
 当前连接守卫结果另见 `WatchdogConnectionState`。`WatchdogState = 7`
-表示私有符号或其他必要设施不可用，watchdog 已安全禁用。
+表示私有符号或其他必要设施不可用，watchdog 已安全禁用；`8` 表示 Watchdog
+仍处于延迟激活阶段（等待 Bluetooth 回调或 120 秒启动宽限期）。
 
 ### 验证
 
@@ -304,8 +314,8 @@ ioreg -l -w0 | grep -E 'BlueToolFixupAPFSVerifyWatchdog|BlueToolFixupAPFSVerifyW
 ./Tests/run-host-tests.sh
 ```
 
-主机测试覆盖连续确认策略、伪串口过滤、未知状态 fail-closed 行为，以及
-同一进程 generation 只发一次信号。主机测试不会执行 XNU 私有符号，也不会
+主机测试覆盖连续确认策略、伪串口过滤、未知状态 fail-closed 行为、120 秒启动
+宽限期、5 分钟采样间隔，以及进程 generation/token 初始化。主机测试不会执行 XNU 私有符号，也不会
 建立真实蓝牙连接。在依赖全版本自动重启前，应在 macOS 14、15、26 上分别
 实测 A2DP/HFP、经典 HID 与 BLE 连接，确认各状态下
 `WatchdogActiveDevices` 非零。

@@ -22,9 +22,10 @@
 | `_apfs_vnop_verify` | 在私有副本中恢复补丁页后调用原校验器 | Boot KC 解析、APFS 映像范围、入口分类、已保留符号、主版本分支 | 不安装 APFS hook；状态中记录原因，页面跟踪仍可使用 |
 | `apfs_vnop_verify` 参数 ABI | 区分 Sonoma/Sequoia 72 字节与 Tahoe 80 字节布局 | Darwin 主版本、编译期 `sizeof/offsetof` 断言 | 未支持版本不安装 APFS hook |
 | Boot KC fileset 与符号表 | 在符号被释放前解析 `_apfs_vnop_verify` | Mach-O 魔数、command 边界、段范围、符号类型、可执行段 | 返回具体 `KCSymbolResult`，不继续调用未知地址 |
-| `proc_task` | 从已跟踪的 `proc_t` 取得 `task_t` | 运行时符号解析、内核版本范围、高半区地址检查 | 三个私有进程符号任一不可用即禁用 watchdog |
+| `proc_task` | 从已跟踪的 `proc_t` 取得 `task_t` | Bluetooth kext 加载回调中运行时解析、内核版本范围、高半区地址检查 | 任一私有进程符号不可用即禁用 watchdog |
 | `get_task_phys_footprint` | 读取 physical footprint | 同上；返回值必须为合理字节数 | 数值异常视为 footprint unknown，不重启 |
 | `psignal` | 对已跟踪 `proc_t` 发送 `SIGKILL` | 同上；调用时再次检查 generation 与退出状态 | 不调用替代的 PID 信号路径 |
+| `proc_iterate` | KAUTH 注册后发现已经运行的 `bluetoothd` | 私有函数指针签名、`PROC_ALLPROCLIST` / `PROC_NOWAITTRANS` 参数及回调返回约定；仅在 120 秒宽限期后的 watchdog worker 调用 | 符号不可用时禁用 watchdog；不按 PID 猜测或弱化为无进程扫描模式 |
 | `KAUTH_FILEOP_EXEC` | 在 `bluetoothd` 执行时记录 PID/generation | scope 注册结果、XNU 提供的路径精确匹配 | 监听器注册失败即禁用 watchdog；不按进程名轮询猜测 |
 | `IOBluetoothDevice` IORegistry 模型 | 判断是否存在活动蓝牙连接 | 类名、属性类型、完整伪串口签名、迭代完整性 | 任何不完整或陌生结构均视为 unknown，阻止重启 |
 | `com.apple.bluetoothd` 的 `KeepAlive` | `SIGKILL` 后重新拉起 | 不依赖私有调用；由 launchd 配置决定 | 若布局改变，进程不会主动由 kext 重新创建 |
@@ -76,15 +77,20 @@ Tahoe 的预计算校验路径及任何未知组合都原样透传。原始缓�
 
 ## 3. Watchdog 私有进程接口
 
-Watchdog 在 `patcherLoaded` 回调中通过 Lilu `solveSymbol` 动态取得：
+Watchdog 不再在早期 `patcherLoaded` 回调中初始化。插件通过 Lilu 的
+`IOBluetoothFamily` kext-load callback 解析私有符号并安排一个 120 秒延迟的
+bootstrap call；之后才由低优先级 worker 注册 KAUTH 和分配周期 worker。符号
+通过 `solveSymbol` 动态取得：
 
 ```text
 task_t   proc_task(proc_t);
 uint64_t get_task_phys_footprint(task_t);
 void     psignal(proc_t, int);
+void     proc_iterate(unsigned int, proc_iterate_fn_t, void *,
+                      proc_iterate_fn_t, void *);
 ```
 
-签名按 Sonoma、Sequoia、Tahoe 对应的 XNU 源码核对；地址必须在 x86_64内核高半区。当前实现没有读取任何私有结构字段，因此不依赖 `proc` 或`task` 的字段偏移。`proc_task` 在 Tahoe 的公开头文件中可能不再声明，但实现中仍存在；移植时应同时检查公开头文件、内部实现和实际导出符号，不能只看其中一项。
+函数地址必须在 x86_64 内核高半区。当前实现没有读取任何私有结构字段，因此不依赖 `proc` 或 `task` 的字段偏移。`proc_iterate` 使用 XNU 内部的 `PROC_ALLPROCLIST` 与 `PROC_NOWAITTRANS` 标志，并只在 worker 中调用；其符号、签名和回调返回约定必须针对 Sonoma、Sequoia、Tahoe 的实际 XNU/KDK 与目标内核导出表逐一验证。任何一项无法验证时，watchdog 必须保持禁用。`proc_task` 在 Tahoe 的公开头文件中可能不再声明，但实现中仍存在；移植时应同时检查公开头文件、内部实现和实际导出符号，不能只看其中一项。
 
 ### 进程身份
 
@@ -94,8 +100,8 @@ void     psignal(proc_t, int);
 
 1. 回调仅用 `proc_selfpid()` 取得 PID；
 2. 通过无锁 CAS 将一个 64 位 token 更新为“新 generation + PID”，不取 process/task 引用、不调用 IOLock、不调度发布线程；
-3. 每 30 分钟运行的 watchdog 线程发现 generation 变化后，才调用 `proc_find()`、核对 `proc_best_name()`、调用私有 `proc_task` 并取得 task 引用；
-4. generation 再次变化或进程退出时，watchdog 线程释放上一个进程和 task 的引用。
+3. KAUTH 注册完成后，worker 通过 `proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, ...)` 执行一次初始扫描。若发现已运行的 `bluetoothd`，只在 token 仍为空时写入 generation 1；如果并发 EXEC 回调已经更新 token，扫描不会覆盖它。后续 watchdog 线程发现 generation 变化后，才调用 `proc_find()`、核对 `proc_best_name()`、调用私有 `proc_task` 并取得 task 引用；
+4. generation 再次变化或进程退出时，watchdog 线程释放上一个进程和 task 的引用。首次采样在 120 秒启动宽限期后进行，后续间隔为 5 分钟。
 
 发信号时再次确认当前 token generation 未变化，然后直接对保存的 `proc_t` 调用 `psignal`，不通过 PID 重新查找。因此即使旧 PID 已被其他进程复用，信号也不会转向新进程。每个 generation 最多请求一次信号，随后等待 launchd 启动新的 `bluetoothd` 执行事件。
 

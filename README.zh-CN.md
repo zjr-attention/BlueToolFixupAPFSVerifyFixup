@@ -259,13 +259,13 @@ coex 轮询是根据同类报告提出的推测；已测得的事实是页脚大
 不再需要 LaunchDaemon 或安装步骤。kext 通过 `KAUTH_FILEOP_EXEC`
 监听器定位 `bluetoothd`。exec 上下文回调只使用 XNU 已提供的路径，
 不分配内存、不做 I/O，只原子记录 PID/generation token；进程查找和
-task 引用都在 watchdog 线程中完成，绝不在 `exec` 内执行。每 30 秒通过
+task 引用都在 watchdog 线程中完成，绝不在 `exec` 内执行。每 30 分钟通过
 动态解析的 XNU 符号读取 task 物理页脚。以下条件全部成立时，kext 只向已跟踪进程发送
 `SIGKILL`，由现有 `com.apple.bluetoothd` `KeepAlive` 任务交给 launchd
 拉起：
 
 - 物理页脚（非 RSS）严格大于 50 MiB（`51200` KiB），且连续两次样本
-  均超过阈值，采样间隔 30 秒；
+  均超过阈值，采样间隔 30 分钟；
 - IORegistry 枚举完整，并且没有活动的 `IOBluetoothDevice` 节点；
 - 唯一允许忽略的节点必须完全匹配内部 incoming-serial 伪设备特征
   （同时具有 `BTTTYName`、`DeviceType = Serial`、`ClassOfDevice = 0`、

@@ -51,6 +51,7 @@ static void testRegistryClassification() {
 static void testConfirmationAndConnectionGuard() {
     WatchdogPolicy policy {};
     const WatchdogConfig config {};
+    assert(kWatchdogIntervalSeconds == 1800);
 
     assert(policy.observe(config, highObservation(7)) == WatchdogAction::None);
     assert(policy.consecutiveHighSamples() == 1);

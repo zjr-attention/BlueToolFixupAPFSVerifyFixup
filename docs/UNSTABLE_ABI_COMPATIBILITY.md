@@ -94,7 +94,7 @@ void     psignal(proc_t, int);
 
 1. 回调仅用 `proc_selfpid()` 取得 PID；
 2. 通过无锁 CAS 将一个 64 位 token 更新为“新 generation + PID”，不取 process/task 引用、不调用 IOLock、不调度发布线程；
-3. 30 秒 watchdog 线程发现 generation 变化后，才调用 `proc_find()`、核对 `proc_best_name()`、调用私有 `proc_task` 并取得 task 引用；
+3. 每 30 分钟运行的 watchdog 线程发现 generation 变化后，才调用 `proc_find()`、核对 `proc_best_name()`、调用私有 `proc_task` 并取得 task 引用；
 4. generation 再次变化或进程退出时，watchdog 线程释放上一个进程和 task 的引用。
 
 发信号时再次确认当前 token generation 未变化，然后直接对保存的 `proc_t` 调用 `psignal`，不通过 PID 重新查找。因此即使旧 PID 已被其他进程复用，信号也不会转向新进程。每个 generation 最多请求一次信号，随后等待 launchd 启动新的 `bluetoothd` 执行事件。

@@ -282,13 +282,13 @@ There is no LaunchDaemon and no installation step. The kext tracks the
 callback uses only the path supplied by XNU, performs no allocation or I/O,
 and atomically records the PID/generation token. Process lookup and task
 reference acquisition happen later on the watchdog thread, never inside
-`exec`. Every 30 seconds the watchdog reads the task's physical footprint
+`exec`. Every 30 minutes the watchdog reads the task's physical footprint
 through dynamically resolved XNU symbols. When **all** of these hold, it sends
 `SIGKILL` to the tracked process and launchd restarts `com.apple.bluetoothd`
 through its existing `KeepAlive` job:
 
 - physical footprint (not RSS) is strictly greater than 50 MiB
-  (`51200` KiB), confirmed by two consecutive samples 30 seconds apart;
+  (`51200` KiB), confirmed by two consecutive samples 30 minutes apart;
 - IORegistry enumeration is complete and contains no active
   `IOBluetoothDevice` node;
 - the only ignored node is the exact internal incoming-serial pseudo-device

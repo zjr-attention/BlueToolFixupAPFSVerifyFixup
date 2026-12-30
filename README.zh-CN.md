@@ -110,6 +110,17 @@ hook 状态和计数器通过线程调用发布到 IORegistry 根节点，而不
 选择部分配置（例如 `CONFIGURATIONS=Release`），或通过旧的 `CONFIGURATION`
 只构建单一配置。
 
+### 发布流水线
+
+合并发布 PR 前，需要将
+`BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` 中的
+`MARKETING_VERSION` 递增到高于最新 GitHub Release 的版本，并在
+`CHANGELOG.md`、`CHANGELOG.zh-CN.md` 中同时新增匹配的
+`## [X.Y.Z]` 章节。PR 合并后，GitHub Actions 流水线会校验版本和变更日志，
+运行测试，构建 Release 与 Debug 两套 x86_64 kext，将两个 ZIP 上传为
+workflow artifact，并发布对应的 GitHub Release。流水线不会创建或批准
+PR，也不会自行修改版本号。
+
 ## OpenCore 安装
 
 将构建出的 `BlueToolFixupAPFSVerifyFixup.kext` 放入 `EFI/OC/Kexts`，并在

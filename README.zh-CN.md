@@ -174,7 +174,12 @@ ioreg -l -w0 | grep -E '"BlueToolFixupAPFSVerify(APFSHook|CodeSignHook)"'
 | `IdentityMismatches` | 检测到的 vnode generation  或文件标识竞争次数 |
 | `CodeSignRevalidations` | 为重新校验恢复页面的次数 |
 | `CodeSignRestorations`、`CodeSignRestoreFailures` | 成功恢复与页面内容异常次数 |
-| `WatchdogEnabled` | kext 已启动时为 `1`；watchdog 守护进程轮询此属性 |
+| `WatchdogEnabled` | kext 内 watchdog 成功初始化时为 `1` |
+| `WatchdogState` | 运行状态：0 禁用、1 等待 `bluetoothd`、2 监控中、3 页脚过高、4 因已连接设备阻塞、5 因未知状态阻塞、6 已请求重启、7 不受支持 |
+| `WatchdogConnectionState` | 活动设备查询结果：0 未知、1 无连接、2 有连接 |
+| `WatchdogActiveDevices`、`WatchdogIgnoredDevices`、`WatchdogUnknownDevices` | 识别到的活动 `IOBluetoothDevice` 节点数、过滤的内部伪串口节点数、无法识别的节点数 |
+| `WatchdogBluetoothDKB` | 最近一次读取的 `bluetoothd` 物理页脚，单位 KiB |
+| `WatchdogRestarts` | 对超过阈值且处于空闲状态的进程发出的 `SIGKILL` 次数 |
 
 查看全部属性：
 
@@ -237,54 +242,60 @@ coex 轮询是根据同类报告提出的推测；已测得的事实是页脚大
 重启后页脚降至约 5 MB，但会断开所有已配对设备，因此手动重启只适合
 蓝牙空闲时。
 
-### 修复：守护进程 LaunchDaemon
+### 修复：kext 内 watchdog
 
-`Helper/watchdog-helper.m` 以 root 从 LaunchDaemon 运行，当且仅当
-以下条件全部满足时重启 `bluetoothd`（`killall bluetoothd`；launchd
-3 秒内自动拉起，页脚从 945 MB 降到约 5 MB）：
+不再需要 LaunchDaemon 或安装步骤。kext 通过 `KAUTH_FILEOP_EXEC`
+监听器定位 `bluetoothd`，并持有该 process 与 task 的引用，避免后续
+PID 复用把信号发给其他进程。每 30 秒通过动态解析的 XNU 符号读取
+task 物理页脚。以下条件全部成立时，kext 只向已跟踪进程发送
+`SIGKILL`，由现有 `com.apple.bluetoothd` `KeepAlive` 任务交给 launchd
+拉起：
 
-- 物理页脚（非 RSS）严格大于 50 MiB（`51200` KiB），且间隔 30 秒
-  二次确认仍超过；
-- `system_profiler SPBluetoothDataType` 的 `Connected:` 段无设备。
+- 物理页脚（非 RSS）严格大于 50 MiB（`51200` KiB），且连续两次样本
+  均超过阈值，采样间隔 30 秒；
+- IORegistry 枚举完整，并且没有活动的 `IOBluetoothDevice` 节点；
+- 唯一允许忽略的节点必须完全匹配内部 incoming-serial 伪设备特征
+  （同时具有 `BTTTYName`、`DeviceType = Serial`、`ClassOfDevice = 0`、
+  `MaxACLPacketSize = 0`）。只匹配到部分特征或不认识的结构一律视为
+  未知，不当作空闲。
 
-`footprint`、`vmmap`、`killall bluetoothd` 均需 root（`bluetoothd`
-以 root 运行）；单独用 `ps` 的 RSS 会漏判。
+真正发信号前会立即再次查询连接状态。迭代器失效、属性缺失、节点结构
+无法识别或页脚读取失败都属于 `Unknown`；任何未知状态都会阻止重启，
+并清除“页脚连续超阈值”的确认进度。
 
-### 生命周期
+### 私有 ABI 兜底
 
-只有一个 LaunchDaemon。kext 在 `apfsVerifyFixupStart()` 中置位
-标志，`publishDiagnostics()` 在 IORegistry 根发布
-`BlueToolFixupAPFSVerifyWatchdogEnabled = 1`。单个 watchdog 二进制
-（`Helper/watchdog-helper.m`，编译为 `/usr/local/bin/bluetoothd-watchdog`，
-以一个 `KeepAlive` LaunchDaemon 注册）每 30 秒用
-`IORegistryEntryCreateCFProperty` 读一次根属性：属性为 `1` 时运行
-`Helper/watchdog-helper.m` 的 `bluetoothd` 页脚检查；属性消失
-（kext 卸载，如重启未加载）时递增 miss 计数，连续 3 次后用
-`launchctl bootout` 自行卸载，驱动卸载后不残留守护进程。Lilu 的
-`kern_stop` 在已启动后返回 `KERN_FAILURE`，运行时无法卸载 kext，故用
-属性轮询代替。不需要 `IOUserClient`。
+所有不稳定接口的清单、失败矩阵、诊断方式和新版 macOS 移植检查表见
+[《不稳定 ABI 兼容性说明》](docs/UNSTABLE_ABI_COMPATIBILITY.md)。
 
-注册一次（需 sudo；`launchctl bootstrap system` 立即注册，无需单独
-的 GUI 确认）。注册是幂等的：已加载时 `install` 只刷新文件、
-不重启服务：
+`proc_task`、`get_task_phys_footprint` 和 `psignal` 是 XNU 私有符号，
+因此 kext 在运行期解析，而不是链接时形成静态依赖。watchdog 只在声明的
+Darwin 23–25 范围内启用，并且只有三个符号都解析为可信内核地址时才启动。
+分配失败、符号缺失、符号地址异常、页脚值超出合理范围、取得 task 引用
+失败或 IORegistry 遍历不完整时，只会禁用或阻塞 watchdog；APFS 页面
+规避继续正常工作，不会退回到可能误杀进程的弱信号路径。
+
+无需查看内核日志即可检查 watchdog：
 
 ```sh
-./Scripts/install-bluetoothd-watchdog.sh install
-# 或：./Scripts/install-bluetoothd-watchdog.sh uninstall
+ioreg -l -w0 | grep -E 'BlueToolFixupAPFSVerifyWatchdog|BlueToolFixupAPFSVerifyWatchdogBluetoothDKB'
 ```
 
-需先构建新 kext 并通过 EFI 加载后，watchdog 才生效。
+`WatchdogEnabled = 1` 且 `WatchdogState = 2` 表示 kext 正在正常监控；
+当前连接守卫结果另见 `WatchdogConnectionState`。`WatchdogState = 7`
+表示私有符号或其他必要设施不可用，watchdog 已安全禁用。
 
 ### 验证
 
 ```sh
-sh Tests/test_bluetoothd_watchdog.sh
 ./Tests/run-host-tests.sh
 ```
 
-守护进程测试用 `clang -framework Foundation -framework IOKit` 编译
-`Helper/watchdog-helper.m`，并在 kext 属性缺失时运行它，验证达到
-miss 阈值后自行 `bootout`。
+主机测试覆盖连续确认策略、伪串口过滤、未知状态 fail-closed 行为，以及
+同一进程 generation 只发一次信号。主机测试不会执行 XNU 私有符号，也不会
+建立真实蓝牙连接。在依赖全版本自动重启前，应在 macOS 14、15、26 上分别
+实测 A2DP/HFP、经典 HID 与 BLE 连接，确认各状态下
+`WatchdogActiveDevices` 非零。
 
 ## 限制与安全说明
 
@@ -301,12 +312,15 @@ miss 阈值后自行 `bootout`。
 - 验证缓冲区超过 1 MiB 时原样透传。该上限是保守的资源限制，不代表 APFS 的实际
   最大验证块大小。
 - 页面表、私有缓冲区路径和 hook 生命周期仅支持 x86_64 与 4 KiB 页。
+- watchdog 依赖未公开的 XNU 进程符号以及 `IOBluetoothFamily` 的
+  IORegistry 结构。每个受支持 macOS 主版本都必须重新验证；数据缺失或
+  结构变化时只会禁用自动重启，不会猜测处理。
 
 ## 项目结构
 
 | 路径 | 作用 |
 | --- | --- |
-| `Sources/kern_start.cpp` | XNU/Lilu 适配、hook 安装、IORegistry 诊断 |
+| `Sources/kern_start.cpp` | XNU/Lilu 适配、hook 安装、IORegistry 诊断及 kext 内 watchdog |
 | `Sources/kmod_info.cpp` | 显式 kext 入口接线和 kmod_info 元数据 |
 | `APFSVerifyPages.hpp` | 页面快照、文件标识、重叠恢复 |
 | `APFSVerifyPageCapture.hpp` | `_cs_validate_page` 状态转换 |
@@ -316,7 +330,8 @@ miss 阈值后自行 `bootout`。
 | `APFSVerifyArgs.hpp` | Sonoma/Sequoia/Tahoe vnop_verify 统一布局与运行期 ABI 选择 |
 | `APFSVerifyCompat.hpp`、`APFSVerifyHookPolicy.hpp` | 版本范围与入口路由策略 |
 | `APFSVerifyDiagnostics.hpp` | hook 状态与原子计数器 |
-| `Helper/watchdog-helper.m`、`LaunchDaemons/`、`Scripts/install-bluetoothd-watchdog.sh` | 单个 LaunchDaemon 守护进程：`BlueToolFixupAPFSVerifyWatchdogEnabled` 为 `1` 时运行 `bluetoothd` 页脚检查（超过 50 MiB 且无设备连接时自动重启）；连续 3 次检测不到 kext 后自行 `bootout` |
+| `APFSVerifyWatchdog.hpp` | 可在主机测试的 watchdog 连续确认策略与保守的 `IOBluetoothDevice` 分类器 |
+| `docs/UNSTABLE_ABI_COMPATIBILITY.md` | 所有不稳定接口的兼容规则、fail-closed 行为、诊断与移植检查表 |
 | `Scripts/` | 依赖准备、构建和运行时验证 |
 | `Tests/` | 主机测试、plist 元数据检查和守护进程测试 |
 

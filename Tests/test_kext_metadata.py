@@ -23,6 +23,15 @@ assert "KernelVersion::Sonoma," in text, "minKernel must remain KernelVersion::S
 assert "KernelVersion::Tahoe," in text, "maxKernel must remain KernelVersion::Tahoe"
 assert "KernelVersion::Monterey," not in text, "unsupported Monterey declaration leaked back in"
 assert "-apfsverifybeta" in text, "beta boot-arg parity with BlueToolFixup -btlfxbeta is required"
+assert "APFSVerifyWatchdog.hpp" in text, "kernel watchdog policy must stay wired into the kext"
+assert "kauth_listen_scope" in text, "bluetoothd must be tracked without a userland helper"
+assert '"_proc_task"' in text and '"_get_task_phys_footprint"' in text and '"_psignal"' in text, \
+    "private watchdog symbols must be resolved dynamically"
+assert "OSDynamicCast(OSNumber" in text and '"ConnectionHandle"' in text, \
+    "kernel watchdog must enumerate active IOBluetoothDevice nodes"
+assert "SIGKILL" in text, "launchd must own bluetoothd respawn after the watchdog signal"
+assert "launchctl" not in text and "system_profiler" not in text, \
+    "kernel watchdog must not invoke userland tools"
 
 # 大版本支持:入口分类不再依赖具体构建号或逐构建 prologue 表。
 assert "classifySupportedEntry(" in text, "kern_start.cpp must use the runtime entry classifier"

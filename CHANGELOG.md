@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.2] - 2026-12-30
+
+### What's New
+
+**In-kext bluetoothd watchdog**
+
+Removed `Helper/`, `LaunchDaemons/`, and the installation script; no root userland daemon registration is required. The kext now tracks `bluetoothd` through a `KAUTH_FILEOP_EXEC` listener and retains process/task references, reads its physical footprint every 30 seconds through dynamically resolved private XNU symbols, and sends `SIGKILL` after two consecutive samples above 50 MiB while IORegistry contains no active `IOBluetoothDevice`. launchd restarts the job through its existing `KeepAlive` policy. The internal incoming-serial pseudo-device is filtered only on its complete known signature. Missing or invalid symbols, abnormal footprint values, unfamiliar property shapes, and incomplete IORegistry walks fail closed without signalling. Added watchdog state, connection, device, footprint, and restart diagnostics plus host policy tests; the compatibility and porting process for unstable interfaces is documented in `docs/UNSTABLE_ABI_COMPATIBILITY.md`.
+
 ## [1.0.1] - 2026-12-28
 
 ### What's New

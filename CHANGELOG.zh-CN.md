@@ -1,5 +1,13 @@
 # 更新日志
 
+## [1.0.3] - 2026-12-30
+
+### 修复
+
+**修复 1.0.2 启动卡进度条**
+
+1.0.2 的 watchdog 在 `KAUTH_FILEOP_EXEC` 回调中命中 `bluetoothd` 后，立即在 exec 上下文取得 process/task 引用并调度发布线程，导致 `bluetoothd` 卡在进入主程序之前，系统登录进度停在 `loginwindow Boot`。1.0.3 将 exec 回调缩到只比较 XNU 已解析的路径，并用无锁 CAS 记录 PID/generation；进程查找、task 引用、页脚读取、IORegistry 查询和信号全部在 30 秒 watchdog 线程执行。Watchdog 保持启用，不移除功能。
+
 ## [1.0.2] - 2026-12-30
 
 ### 更新内容

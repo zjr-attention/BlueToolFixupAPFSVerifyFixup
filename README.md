@@ -276,10 +276,12 @@ manual restart is only safe while Bluetooth is idle.
 ### Fix: in-kext watchdog
 
 There is no LaunchDaemon and no installation step. The kext tracks the
-`bluetoothd` process through a `KAUTH_FILEOP_EXEC` listener and holds
-references to that process and task so a later PID reuse cannot redirect
-a signal. Every 30 seconds it reads the task's physical footprint through
-dynamically resolved XNU symbols. When **all** of these hold, it sends
+`bluetoothd` process through a `KAUTH_FILEOP_EXEC` listener. The exec-context
+callback uses only the path supplied by XNU, performs no allocation or I/O,
+and atomically records the PID/generation token. Process lookup and task
+reference acquisition happen later on the watchdog thread, never inside
+`exec`. Every 30 seconds the watchdog reads the task's physical footprint
+through dynamically resolved XNU symbols. When **all** of these hold, it sends
 `SIGKILL` to the tracked process and launchd restarts `com.apple.bluetoothd`
 through its existing `KeepAlive` job:
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.3] - 2026-12-30
+
+### Fixes
+
+**Fix the 1.0.2 boot-progress hang**
+
+After the 1.0.2 `KAUTH_FILEOP_EXEC` callback matched `bluetoothd`, it immediately acquired process/task references and scheduled diagnostics from the exec context. That left `bluetoothd` stuck before reaching its main program while the login progress remained at `loginwindow Boot`. Version 1.0.3 reduces the exec callback to comparing the path already resolved by XNU and atomically recording a PID/generation token with a lock-free CAS. Process lookup, task references, footprint reads, IORegistry queries, and signalling now all run on the 30-second watchdog thread. The watchdog remains enabled rather than being removed.
+
 ## [1.0.2] - 2026-12-30
 
 ### What's New

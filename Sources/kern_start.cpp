@@ -31,12 +31,12 @@ static uint8_t *gPageScratch {};
 static thread_call_t gPublishCall {};
 static Diagnostics gDiagnostics {};
 static bool gWatchdogEnabled {};
-static IOLock *gWatchdogLock {};
 static thread_call_t gWatchdogCall {};
 static kauth_listener_t gWatchdogExecListener {};
 static proc_t gWatchdogProcess {};
 static task_t gWatchdogTask {};
-static uint64_t gWatchdogGeneration {};
+static uint64_t gWatchdogExecToken {};
+static uint32_t gWatchdogTrackedGeneration {};
 static WatchdogPolicy gWatchdogPolicy {};
 static bool gWatchdogInitialized {};
 static uint32_t gWatchdogState {};
@@ -221,64 +221,82 @@ static bool watchdogPathMatches(const char *path) {
          strcmp(path, "/private/usr/sbin/bluetoothd") == 0);
 }
 
+static uint64_t nextWatchdogExecToken(uint64_t previous, uint32_t pid) {
+    uint32_t generation = static_cast<uint32_t>(previous >> 32);
+    if (++generation == 0)
+        generation = 1;
+    return (static_cast<uint64_t>(generation) << 32) | pid;
+}
+
 static int watchdogExecCallback(kauth_cred_t, void *, kauth_action_t action,
-                                uintptr_t arg0, uintptr_t,
+                                uintptr_t, uintptr_t arg1,
                                 uintptr_t, uintptr_t) {
-    if (action != KAUTH_FILEOP_EXEC || !gWatchdogLock)
-        return 0;
+    if (action != KAUTH_FILEOP_EXEC)
+        return KAUTH_RESULT_ALLOW;
 
-    // XNU's current fileop ABI passes the executable vnode in arg0 and zero
-    // in arg1 despite the historical header comment mentioning a path. Resolve
-    // the vnode directly so no caller-supplied pointer is dereferenced.
-    vnode_t vnode = reinterpret_cast<vnode_t>(arg0);
-    char pathBuffer[PATH_MAX] {};
-    int pathLength = sizeof(pathBuffer);
-    if (!vnode || vn_getpath(vnode, pathBuffer, &pathLength) != 0 ||
-        !watchdogPathMatches(pathBuffer))
-        return 0;
+    // kauth_authorize_fileop supplies the resolved path in arg1. Keep this
+    // exec-context callback allocation-free and non-blocking: record only the
+    // pid/generation token. Process/task lookup, footprint reads, IORegistry
+    // walks, and signalling all happen later on the watchdog thread.
+    if (!watchdogPathMatches(reinterpret_cast<const char *>(arg1)))
+        return KAUTH_RESULT_ALLOW;
 
-    proc_t process = proc_self();
-    if (!process)
-        return 0;
-    task_t task = gWatchdogProcTask(process);
-    if (!task) {
-        (void)proc_rele(process);
-        return 0;
+    const int pid = proc_selfpid();
+    if (pid <= 0)
+        return KAUTH_RESULT_ALLOW;
+
+    uint64_t previous = __atomic_load_n(&gWatchdogExecToken, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint64_t token =
+            nextWatchdogExecToken(previous, static_cast<uint32_t>(pid));
+        if (__atomic_compare_exchange_n(&gWatchdogExecToken, &previous, token,
+                false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            break;
     }
-    task_reference(task);
-
-    IOLockLock(gWatchdogLock);
-    proc_t previous = gWatchdogProcess;
-    task_t previousTask = gWatchdogTask;
-    gWatchdogProcess = process;
-    gWatchdogTask = task;
-    if (++gWatchdogGeneration == 0)
-        ++gWatchdogGeneration;
-    IOLockUnlock(gWatchdogLock);
-
-    if (previousTask)
-        task_deallocate(previousTask);
-    if (previous)
-        (void)proc_rele(previous);
-    requestPublish();
-    return 0;
+    return KAUTH_RESULT_ALLOW;
 }
 
 static WatchdogProcessSample sampleWatchdogProcess() {
     WatchdogProcessSample sample {};
-    proc_t released = nullptr;
-    task_t releasedTask = nullptr;
 
-    IOLockLock(gWatchdogLock);
-    if (gWatchdogProcess && proc_exiting(gWatchdogProcess)) {
-        released = gWatchdogProcess;
-        releasedTask = gWatchdogTask;
+    const uint64_t token = __atomic_load_n(&gWatchdogExecToken, __ATOMIC_ACQUIRE);
+    const uint32_t observedGeneration = static_cast<uint32_t>(token >> 32);
+    const uint32_t observedPid = static_cast<uint32_t>(token);
+
+    if (gWatchdogProcess &&
+        (gWatchdogTrackedGeneration != observedGeneration ||
+         proc_exiting(gWatchdogProcess))) {
+        if (gWatchdogTask)
+            task_deallocate(gWatchdogTask);
+        (void)proc_rele(gWatchdogProcess);
         gWatchdogProcess = nullptr;
         gWatchdogTask = nullptr;
+        gWatchdogTrackedGeneration = 0;
     }
-    if (gWatchdogProcess && gWatchdogTask) {
+
+    if (!gWatchdogProcess && observedPid != 0) {
+        proc_t process = proc_find(static_cast<int>(observedPid));
+        if (process) {
+            const char *name = proc_best_name(process);
+            if (name && strcmp(name, "bluetoothd") == 0) {
+                task_t task = gWatchdogProcTask(process);
+                if (task) {
+                    task_reference(task);
+                    gWatchdogProcess = process;
+                    gWatchdogTask = task;
+                    gWatchdogTrackedGeneration = observedGeneration;
+                    process = nullptr;
+                }
+            }
+            if (process)
+                (void)proc_rele(process);
+        }
+    }
+
+    if (gWatchdogProcess && gWatchdogTask &&
+        gWatchdogTrackedGeneration == observedGeneration) {
         sample.alive = true;
-        sample.generation = gWatchdogGeneration;
+        sample.generation = gWatchdogTrackedGeneration;
         const uint64_t footprint = gWatchdogTaskFootprint(gWatchdogTask);
         // A footprint beyond one pebibyte means the private ABI returned
         // an unexpected value. Leave it unknown rather than acting on it.
@@ -287,12 +305,6 @@ static WatchdogProcessSample sampleWatchdogProcess() {
             sample.footprintBytes = footprint;
         }
     }
-    IOLockUnlock(gWatchdogLock);
-
-    if (released)
-        (void)proc_rele(released);
-    if (releasedTask)
-        task_deallocate(releasedTask);
     return sample;
 }
 
@@ -366,15 +378,15 @@ static void storeWatchdogConnectionDiagnostics(
 }
 
 static bool signalWatchdogProcess(uint64_t generation) {
-    bool signalled = false;
-    IOLockLock(gWatchdogLock);
-    if (gWatchdogProcess && gWatchdogGeneration == generation &&
-        !proc_exiting(gWatchdogProcess)) {
-        gWatchdogProcessSignal(gWatchdogProcess, SIGKILL);
-        signalled = true;
-    }
-    IOLockUnlock(gWatchdogLock);
-    return signalled;
+    const uint64_t token = __atomic_load_n(&gWatchdogExecToken, __ATOMIC_ACQUIRE);
+    if (static_cast<uint32_t>(token >> 32) != generation)
+        return false;
+    if (!gWatchdogProcess || gWatchdogTrackedGeneration != generation ||
+        proc_exiting(gWatchdogProcess))
+        return false;
+
+    gWatchdogProcessSignal(gWatchdogProcess, SIGKILL);
+    return true;
 }
 
 static void evaluateKernelWatchdog() {
@@ -489,18 +501,9 @@ static void initializeKernelWatchdog(KernelPatcher &patcher) {
     gWatchdogTaskFootprint = reinterpret_cast<WatchdogTaskFootprint>(footprint);
     gWatchdogProcessSignal = reinterpret_cast<WatchdogProcessSignal>(processSignal);
 
-    gWatchdogLock = IOLockAlloc();
     gWatchdogCall = thread_call_allocate_with_priority(
         watchdogPoll, nullptr, THREAD_CALL_PRIORITY_LOW);
-    if (!gWatchdogLock || !gWatchdogCall) {
-        if (gWatchdogCall) {
-            (void)thread_call_free(gWatchdogCall);
-            gWatchdogCall = nullptr;
-        }
-        if (gWatchdogLock) {
-            IOLockFree(gWatchdogLock);
-            gWatchdogLock = nullptr;
-        }
+    if (!gWatchdogCall) {
         gWatchdogProcTask = nullptr;
         gWatchdogTaskFootprint = nullptr;
         gWatchdogProcessSignal = nullptr;
@@ -513,8 +516,6 @@ static void initializeKernelWatchdog(KernelPatcher &patcher) {
     if (!gWatchdogExecListener) {
         (void)thread_call_free(gWatchdogCall);
         gWatchdogCall = nullptr;
-        IOLockFree(gWatchdogLock);
-        gWatchdogLock = nullptr;
         gWatchdogProcTask = nullptr;
         gWatchdogTaskFootprint = nullptr;
         gWatchdogProcessSignal = nullptr;

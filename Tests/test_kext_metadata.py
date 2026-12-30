@@ -32,6 +32,13 @@ assert "OSDynamicCast(OSNumber" in text and '"ConnectionHandle"' in text, \
 assert "SIGKILL" in text, "launchd must own bluetoothd respawn after the watchdog signal"
 assert "launchctl" not in text and "system_profiler" not in text, \
     "kernel watchdog must not invoke userland tools"
+exec_callback = text[text.index("static int watchdogExecCallback"):
+                     text.index("static WatchdogProcessSample sampleWatchdogProcess")]
+assert "proc_selfpid" in exec_callback and "__atomic_compare_exchange_n" in exec_callback
+for forbidden in ("proc_find", "proc_task", "task_reference", "IOLock",
+                  "requestPublish", "gWatchdogProcTask"):
+    assert forbidden not in exec_callback, \
+        f"exec callback must stay non-blocking and defer {forbidden} to the watchdog thread"
 
 # 大版本支持:入口分类不再依赖具体构建号或逐构建 prologue 表。
 assert "classifySupportedEntry(" in text, "kern_start.cpp must use the runtime entry classifier"

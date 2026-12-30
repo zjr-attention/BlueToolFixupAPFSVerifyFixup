@@ -121,6 +121,17 @@ Set `BUILD_LOG` or `BUILD_PRODUCTS` to override those paths, `CONFIGURATIONS`
 to select a subset (for example `CONFIGURATIONS=Release`), or the legacy
 `CONFIGURATION` to build exactly one configuration.
 
+### Release Workflow
+
+Before merging a release PR, increase `MARKETING_VERSION` in
+`BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` above the latest
+GitHub Release and add matching `## [X.Y.Z]` sections to both
+`CHANGELOG.md` and `CHANGELOG.zh-CN.md`. After merge, the GitHub Actions
+workflow validates those inputs, runs the tests, builds Release and Debug
+x86_64 kexts, uploads both ZIPs as workflow artifacts, and publishes the
+corresponding GitHub Release. The workflow does not create or approve pull
+requests and does not modify the version itself.
+
 ## OpenCore Installation
 
 Copy the built `BlueToolFixupAPFSVerifyFixup.kext` to `EFI/OC/Kexts` and add it

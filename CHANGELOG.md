@@ -6,7 +6,11 @@
 
 **In-kext bluetoothd watchdog**
 
-Removed `Helper/`, `LaunchDaemons/`, and the installation script; no root userland daemon registration is required. The kext now tracks `bluetoothd` through a `KAUTH_FILEOP_EXEC` listener and retains process/task references, reads its physical footprint every 30 seconds through dynamically resolved private XNU symbols, and sends `SIGKILL` after two consecutive samples above 50 MiB while IORegistry contains no active `IOBluetoothDevice`. launchd restarts the job through its existing `KeepAlive` policy. The internal incoming-serial pseudo-device is filtered only on its complete known signature. Missing or invalid symbols, abnormal footprint values, unfamiliar property shapes, and incomplete IORegistry walks fail closed without signalling. Added watchdog state, connection, device, footprint, and restart diagnostics plus host policy tests; the compatibility and porting process for unstable interfaces is documented in `docs/UNSTABLE_ABI_COMPATIBILITY.md`.
+Removed `Helper/`, `LaunchDaemons/`, and the installation script; no root userland daemon registration is required. The kext tracks `bluetoothd` through a `KAUTH_FILEOP_EXEC` listener. The exec callback only compares the path already resolved by XNU and records a PID/generation token with a lock-free CAS. Process lookup, task references, footprint reads, IORegistry queries, and signalling all run on the watchdog thread every 30 minutes. The watchdog sends `SIGKILL` after two consecutive samples above 50 MiB while IORegistry contains no active `IOBluetoothDevice`; launchd restarts the job through its existing `KeepAlive` policy. The internal incoming-serial pseudo-device is filtered only on its complete known signature. Missing or invalid symbols, abnormal footprint values, unfamiliar property shapes, and incomplete IORegistry walks fail closed without signalling. Added watchdog state, connection, device, footprint, and restart diagnostics plus host policy tests; the compatibility and porting process for unstable interfaces is documented in `docs/UNSTABLE_ABI_COMPATIBILITY.md`.
+
+**Fix the initial 1.0.2 boot-progress hang**
+
+The initial 1.0.2 `KAUTH_FILEOP_EXEC` callback acquired process/task references and scheduled diagnostics from the exec context after matching `bluetoothd`. That left `bluetoothd` stuck before its main program while login progress remained at `loginwindow Boot`. The corrected 1.0.2 moves all of those operations to the watchdog thread and keeps the watchdog enabled.
 
 ## [1.0.1] - 2026-12-28
 

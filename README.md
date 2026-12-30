@@ -34,7 +34,7 @@ would have checked before `BlueToolFixup` patched them in memory.**
 | Bluetooth controller | Broadcom BCM20702A0, firmware v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.2 |
 
 ## How It Works
 
@@ -123,10 +123,12 @@ to select a subset (for example `CONFIGURATIONS=Release`), or the legacy
 
 ### Release Workflow
 
-Before merging a release PR, increase `MARKETING_VERSION` in
-`BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` above the latest
-GitHub Release and add matching `## [X.Y.Z]` sections to both
-`CHANGELOG.md` and `CHANGELOG.zh-CN.md`. After merge, the GitHub Actions
+Before merging a release PR, set `MARKETING_VERSION` in
+`BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` to the release
+version and add matching `## [X.Y.Z]` sections to both `CHANGELOG.md` and
+`CHANGELOG.zh-CN.md`. The version may not be lower than the latest GitHub
+Release; an equal version intentionally rebuilds and replaces that release's
+assets. After merge, the GitHub Actions
 workflow validates those inputs, runs the tests, builds Release and Debug
 x86_64 kexts, uploads both ZIPs as workflow artifacts, and publishes the
 corresponding GitHub Release. The workflow does not create or approve pull
@@ -276,15 +278,17 @@ manual restart is only safe while Bluetooth is idle.
 ### Fix: in-kext watchdog
 
 There is no LaunchDaemon and no installation step. The kext tracks the
-`bluetoothd` process through a `KAUTH_FILEOP_EXEC` listener and holds
-references to that process and task so a later PID reuse cannot redirect
-a signal. Every 30 seconds it reads the task's physical footprint through
-dynamically resolved XNU symbols. When **all** of these hold, it sends
+`bluetoothd` process through a `KAUTH_FILEOP_EXEC` listener. The exec-context
+callback uses only the path supplied by XNU, performs no allocation or I/O,
+and atomically records the PID/generation token. Process lookup and task
+reference acquisition happen later on the watchdog thread, never inside
+`exec`. Every 30 minutes the watchdog reads the task's physical footprint
+through dynamically resolved XNU symbols. When **all** of these hold, it sends
 `SIGKILL` to the tracked process and launchd restarts `com.apple.bluetoothd`
 through its existing `KeepAlive` job:
 
 - physical footprint (not RSS) is strictly greater than 50 MiB
-  (`51200` KiB), confirmed by two consecutive samples 30 seconds apart;
+  (`51200` KiB), confirmed by two consecutive samples 30 minutes apart;
 - IORegistry enumeration is complete and contains no active
   `IOBluetoothDevice` node;
 - the only ignored node is the exact internal incoming-serial pseudo-device

@@ -33,7 +33,7 @@
 | 蓝牙控制器 | Broadcom BCM20702A0，固件v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.2 |
 
 ## 工作原理
 
@@ -114,9 +114,10 @@ hook 状态和计数器通过线程调用发布到 IORegistry 根节点，而不
 
 合并发布 PR 前，需要将
 `BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` 中的
-`MARKETING_VERSION` 递增到高于最新 GitHub Release 的版本，并在
-`CHANGELOG.md`、`CHANGELOG.zh-CN.md` 中同时新增匹配的
-`## [X.Y.Z]` 章节。PR 合并后，GitHub Actions 流水线会校验版本和变更日志，
+`MARKETING_VERSION` 设置为待发布版本，并在 `CHANGELOG.md`、
+`CHANGELOG.zh-CN.md` 中同时新增匹配的 `## [X.Y.Z]` 章节。版本不得低于
+最新 GitHub Release；版本相等时会按同版本重建并替换现有 Release 资产。
+PR 合并后，GitHub Actions 流水线会校验版本和变更日志，
 运行测试，构建 Release 与 Debug 两套 x86_64 kext，将两个 ZIP 上传为
 workflow artifact，并发布对应的 GitHub Release。流水线不会创建或批准
 PR，也不会自行修改版本号。
@@ -256,14 +257,15 @@ coex 轮询是根据同类报告提出的推测；已测得的事实是页脚大
 ### 修复：kext 内 watchdog
 
 不再需要 LaunchDaemon 或安装步骤。kext 通过 `KAUTH_FILEOP_EXEC`
-监听器定位 `bluetoothd`，并持有该 process 与 task 的引用，避免后续
-PID 复用把信号发给其他进程。每 30 秒通过动态解析的 XNU 符号读取
-task 物理页脚。以下条件全部成立时，kext 只向已跟踪进程发送
+监听器定位 `bluetoothd`。exec 上下文回调只使用 XNU 已提供的路径，
+不分配内存、不做 I/O，只原子记录 PID/generation token；进程查找和
+task 引用都在 watchdog 线程中完成，绝不在 `exec` 内执行。每 30 分钟通过
+动态解析的 XNU 符号读取 task 物理页脚。以下条件全部成立时，kext 只向已跟踪进程发送
 `SIGKILL`，由现有 `com.apple.bluetoothd` `KeepAlive` 任务交给 launchd
 拉起：
 
 - 物理页脚（非 RSS）严格大于 50 MiB（`51200` KiB），且连续两次样本
-  均超过阈值，采样间隔 30 秒；
+  均超过阈值，采样间隔 30 分钟；
 - IORegistry 枚举完整，并且没有活动的 `IOBluetoothDevice` 节点；
 - 唯一允许忽略的节点必须完全匹配内部 incoming-serial 伪设备特征
   （同时具有 `BTTTYName`、`DeviceType = Serial`、`ClassOfDevice = 0`、

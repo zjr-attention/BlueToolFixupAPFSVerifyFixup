@@ -8,7 +8,7 @@ namespace APFSVerify {
 // signal the already-tracked bluetoothd process. It never spawns a process:
 // launchd restarts bluetoothd after SIGKILL.
 constexpr uint64_t kWatchdogThresholdBytes = 51200ULL * 1024ULL;
-constexpr uint32_t kWatchdogIntervalSeconds = 30;
+constexpr uint32_t kWatchdogIntervalSeconds = 30 * 60;
 constexpr uint32_t kWatchdogConfirmations = 2;
 
 enum class WatchdogConnectionState : uint8_t {

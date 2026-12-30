@@ -25,7 +25,7 @@
 | `proc_task` | 从已跟踪的 `proc_t` 取得 `task_t` | 运行时符号解析、内核版本范围、高半区地址检查 | 三个私有进程符号任一不可用即禁用 watchdog |
 | `get_task_phys_footprint` | 读取 physical footprint | 同上；返回值必须为合理字节数 | 数值异常视为 footprint unknown，不重启 |
 | `psignal` | 对已跟踪 `proc_t` 发送 `SIGKILL` | 同上；调用时再次检查 generation 与退出状态 | 不调用替代的 PID 信号路径 |
-| `KAUTH_FILEOP_EXEC` | 在 `bluetoothd` 执行时取得进程引用 | scope 注册结果、vnode 路径精确匹配 | 监听器注册失败即禁用 watchdog；不按进程名轮询猜测 |
+| `KAUTH_FILEOP_EXEC` | 在 `bluetoothd` 执行时记录 PID/generation | scope 注册结果、XNU 提供的路径精确匹配 | 监听器注册失败即禁用 watchdog；不按进程名轮询猜测 |
 | `IOBluetoothDevice` IORegistry 模型 | 判断是否存在活动蓝牙连接 | 类名、属性类型、完整伪串口签名、迭代完整性 | 任何不完整或陌生结构均视为 unknown，阻止重启 |
 | `com.apple.bluetoothd` 的 `KeepAlive` | `SIGKILL` 后重新拉起 | 不依赖私有调用；由 launchd 配置决定 | 若布局改变，进程不会主动由 kext 重新创建 |
 
@@ -88,16 +88,16 @@ void     psignal(proc_t, int);
 
 ### 进程身份
 
-`KAUTH_FILEOP_EXEC` 触发时，回调根据 arg0 的 vnode 解析可执行路径，并精确匹配 `/usr/sbin/bluetoothd` 或 `/private/usr/sbin/bluetoothd`。头文件曾把 arg1 描述为路径，但当前 XNU 实际传入 0，因此实现忽略 arg1，避免解引用出处不明确的指针。
+`kauth_authorize_fileop` 会先用 `vn_getpath` 解析 vnode，并在 `arg1` 传入该内核路径。`KAUTH_FILEOP_EXEC` 回调直接比较 `arg1` 与 `/usr/sbin/bluetoothd` 或 `/private/usr/sbin/bluetoothd`，不再二次解析 vnode，也不在 exec 上下文执行可能阻塞或重入的操作。
 
 确认路径后：
 
-1. 用 `proc_self()` 取得带引用的进程对象；
-2. 用动态解析的 `proc_task` 取得 task，并调用 `task_reference`；
-3. 用 IOLock 替换当前跟踪对象，同时增加 generation；
-4. 释放上一个进程和 task 的引用。
+1. 回调仅用 `proc_selfpid()` 取得 PID；
+2. 通过无锁 CAS 将一个 64 位 token 更新为“新 generation + PID”，不取 process/task 引用、不调用 IOLock、不调度发布线程；
+3. 每 30 分钟运行的 watchdog 线程发现 generation 变化后，才调用 `proc_find()`、核对 `proc_best_name()`、调用私有 `proc_task` 并取得 task 引用；
+4. generation 再次变化或进程退出时，watchdog 线程释放上一个进程和 task 的引用。
 
-发信号时直接对保存的 `proc_t` 调用 `psignal`，不通过 PID 重新查找。因此即使旧 PID 已被其他进程复用，信号也不会转向新进程。每个 generation最多请求一次信号，随后等待 launchd 启动新的 `bluetoothd` 执行事件。
+发信号时再次确认当前 token generation 未变化，然后直接对保存的 `proc_t` 调用 `psignal`，不通过 PID 重新查找。因此即使旧 PID 已被其他进程复用，信号也不会转向新进程。每个 generation 最多请求一次信号，随后等待 launchd 启动新的 `bluetoothd` 执行事件。
 
 ### 数值检查
 

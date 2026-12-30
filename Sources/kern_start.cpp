@@ -32,6 +32,7 @@ static thread_call_t gPublishCall {};
 static Diagnostics gDiagnostics {};
 static bool gWatchdogEnabled {};
 static thread_call_t gWatchdogCall {};
+static thread_call_t gWatchdogBootstrapCall {};
 static kauth_listener_t gWatchdogExecListener {};
 static proc_t gWatchdogProcess {};
 static task_t gWatchdogTask {};
@@ -39,6 +40,7 @@ static uint64_t gWatchdogExecToken {};
 static uint32_t gWatchdogTrackedGeneration {};
 static WatchdogPolicy gWatchdogPolicy {};
 static bool gWatchdogInitialized {};
+static bool gWatchdogInitialScanDone {};
 static uint32_t gWatchdogState {};
 static uint32_t gWatchdogConnectionState {};
 static uint32_t gWatchdogActiveDevices {};
@@ -54,6 +56,10 @@ using WatchdogProcessSignal = void (*)(proc_t, int);
 static WatchdogProcTask gWatchdogProcTask {};
 static WatchdogTaskFootprint gWatchdogTaskFootprint {};
 static WatchdogProcessSignal gWatchdogProcessSignal {};
+using WatchdogProcIterateCallback = int (*)(proc_t, void *);
+using WatchdogProcIterate = void (*)(unsigned int, WatchdogProcIterateCallback,
+                                     void *, WatchdogProcIterateCallback, void *);
+static WatchdogProcIterate gWatchdogProcIterate {};
 static mach_vm_address_t gOriginalCSValidate {};
 static mach_vm_address_t gOriginalAPFSVerify {};
 static mach_vm_address_t gEarlyAPFSVerify {};
@@ -87,6 +93,14 @@ static const char *gAPFSPaths[] {
 };
 static KernelPatcher::KextInfo gAPFSInfo {
     "com.apple.filesystems.apfs", gAPFSPaths, 1, {true}, {}, KernelPatcher::KextInfo::Unloaded
+};
+
+static const char *gBluetoothFamilyPaths[] {
+    "/System/Library/Extensions/IOBluetoothFamily.kext/Contents/MacOS/IOBluetoothFamily"
+};
+static KernelPatcher::KextInfo gBluetoothFamilyInfo {
+    "com.apple.iokit.IOBluetoothFamily", gBluetoothFamilyPaths, 1,
+    {true}, {}, KernelPatcher::KextInfo::Unloaded
 };
 
 static void lockState(void *) { IOLockLock(gStateLock); }
@@ -199,6 +213,7 @@ enum : uint32_t {
     kWatchdogStateBlockedByUnknownState = 5,
     kWatchdogStateRestartRequested = 6,
     kWatchdogStateUnsupported = 7,
+    kWatchdogStateDeferred = 8,
 };
 
 struct WatchdogProcessSample {
@@ -219,13 +234,6 @@ static bool watchdogPathMatches(const char *path) {
     return path &&
         (strcmp(path, "/usr/sbin/bluetoothd") == 0 ||
          strcmp(path, "/private/usr/sbin/bluetoothd") == 0);
-}
-
-static uint64_t nextWatchdogExecToken(uint64_t previous, uint32_t pid) {
-    uint32_t generation = static_cast<uint32_t>(previous >> 32);
-    if (++generation == 0)
-        generation = 1;
-    return (static_cast<uint64_t>(generation) << 32) | pid;
 }
 
 static int watchdogExecCallback(kauth_cred_t, void *, kauth_action_t action,
@@ -254,6 +262,39 @@ static int watchdogExecCallback(kauth_cred_t, void *, kauth_action_t action,
             break;
     }
     return KAUTH_RESULT_ALLOW;
+}
+
+// proc_iterate is deliberately used only on the late watchdog worker path.
+// The constants match XNU's PROC_ALLPROCLIST / PROC_NOWAITTRANS and callback
+// return contract. If the private symbol is unavailable, watchdog startup fails
+// closed rather than silently missing a bluetoothd that was already running.
+enum : unsigned int {
+    kProcAllProcList = 1U,
+    kProcNoWaitTransitions = 4U,
+};
+enum : int {
+    kProcReturned = 0,
+    kProcReturnedDone = 1,
+};
+
+static int captureExistingBluetoothD(proc_t process, void *) {
+    if (!process || proc_exiting(process))
+        return kProcReturned;
+    const char *name = proc_best_name(process);
+    if (!name || strcmp(name, "bluetoothd") != 0)
+        return kProcReturned;
+
+    const int pid = proc_pid(process);
+    if (pid > 0) {
+        uint64_t expected = 0;
+        const uint64_t initial = initialWatchdogExecToken(
+            static_cast<uint32_t>(pid));
+        // KAUTH is registered before this scan. A concurrent/newer exec event
+        // wins because this bootstrap token is installed only into an empty slot.
+        (void)__atomic_compare_exchange_n(&gWatchdogExecToken, &expected,
+            initial, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    return kProcReturnedDone;
 }
 
 static WatchdogProcessSample sampleWatchdogProcess() {
@@ -452,6 +493,14 @@ static void watchdogPoll(thread_call_param_t, thread_call_param_t) {
     if (!__atomic_load_n(&gWatchdogEnabled, __ATOMIC_ACQUIRE))
         return;
 
+    if (!__atomic_load_n(&gWatchdogInitialScanDone, __ATOMIC_ACQUIRE)) {
+        // The initial process walk runs after KAUTH registration, on the
+        // low-priority worker rather than in a Lilu/kext-load callback.
+        gWatchdogProcIterate(kProcAllProcList | kProcNoWaitTransitions,
+            captureExistingBluetoothD, nullptr, nullptr, nullptr);
+        __atomic_store_n(&gWatchdogInitialScanDone, true, __ATOMIC_RELEASE);
+    }
+
     evaluateKernelWatchdog();
 
     uint64_t interval = 0;
@@ -473,6 +522,53 @@ static void disableUnsupportedWatchdog(const char *reason) {
     requestPublish();
 }
 
+static void watchdogBootstrap(thread_call_param_t, thread_call_param_t) {
+    // This callback runs after the startup grace period. KAUTH registration and
+    // the recurring worker allocation are intentionally kept out of the early
+    // Lilu/Kext load callback.
+    if (gWatchdogBootstrapCall) {
+        (void)thread_call_free(gWatchdogBootstrapCall);
+        gWatchdogBootstrapCall = nullptr;
+    }
+
+    gWatchdogCall = thread_call_allocate_with_priority(
+        watchdogPoll, nullptr, THREAD_CALL_PRIORITY_LOW);
+    if (!gWatchdogCall) {
+        gWatchdogProcTask = nullptr;
+        gWatchdogTaskFootprint = nullptr;
+        gWatchdogProcessSignal = nullptr;
+        gWatchdogProcIterate = nullptr;
+        disableUnsupportedWatchdog("watchdog worker allocation failed after startup grace period");
+        return;
+    }
+
+    gWatchdogExecListener =
+        kauth_listen_scope(KAUTH_SCOPE_FILEOP, watchdogExecCallback, nullptr);
+    if (!gWatchdogExecListener) {
+        (void)thread_call_free(gWatchdogCall);
+        gWatchdogCall = nullptr;
+        gWatchdogProcTask = nullptr;
+        gWatchdogTaskFootprint = nullptr;
+        gWatchdogProcessSignal = nullptr;
+        gWatchdogProcIterate = nullptr;
+        disableUnsupportedWatchdog("exec tracking listener registration failed");
+        return;
+    }
+
+    __atomic_store_n(&gWatchdogState, kWatchdogStateWaitingForProcess,
+        __ATOMIC_RELAXED);
+    __atomic_store_n(&gWatchdogEnabled, true, __ATOMIC_RELEASE);
+    DBGLOG(MODULE_SHORT,
+        "kernel watchdog activated after startup grace: threshold=%llu KiB interval=%u s confirmations=%u",
+        kWatchdogThresholdBytes >> 10, kWatchdogIntervalSeconds,
+        kWatchdogConfirmations);
+    requestPublish();
+
+    // The first low-priority poll scans existing processes after listener
+    // registration, so it cannot miss an EXEC that races with the scan.
+    thread_call_enter(gWatchdogCall);
+}
+
 static void initializeKernelWatchdog(KernelPatcher &patcher) {
     if (__atomic_exchange_n(&gWatchdogInitialized, true, __ATOMIC_ACQ_REL))
         return;
@@ -491,7 +587,8 @@ static void initializeKernelWatchdog(KernelPatcher &patcher) {
     const mach_vm_address_t procTask = resolve("_proc_task");
     const mach_vm_address_t footprint = resolve("_get_task_phys_footprint");
     const mach_vm_address_t processSignal = resolve("_psignal");
-    if (!procTask || !footprint || !processSignal) {
+    const mach_vm_address_t procIterate = resolve("_proc_iterate");
+    if (!procTask || !footprint || !processSignal || !procIterate) {
         disableUnsupportedWatchdog(
             "required private kernel symbols are unavailable or invalid");
         return;
@@ -500,42 +597,30 @@ static void initializeKernelWatchdog(KernelPatcher &patcher) {
     gWatchdogProcTask = reinterpret_cast<WatchdogProcTask>(procTask);
     gWatchdogTaskFootprint = reinterpret_cast<WatchdogTaskFootprint>(footprint);
     gWatchdogProcessSignal = reinterpret_cast<WatchdogProcessSignal>(processSignal);
+    gWatchdogProcIterate = reinterpret_cast<WatchdogProcIterate>(procIterate);
 
-    gWatchdogCall = thread_call_allocate_with_priority(
-        watchdogPoll, nullptr, THREAD_CALL_PRIORITY_LOW);
-    if (!gWatchdogCall) {
+    // Only a single delayed bootstrap call is allocated here. The KAUTH
+    // listener and recurring worker are created later, after the grace period.
+    gWatchdogBootstrapCall = thread_call_allocate_with_priority(
+        watchdogBootstrap, nullptr, THREAD_CALL_PRIORITY_LOW);
+    if (!gWatchdogBootstrapCall) {
         gWatchdogProcTask = nullptr;
         gWatchdogTaskFootprint = nullptr;
         gWatchdogProcessSignal = nullptr;
-        disableUnsupportedWatchdog("watchdog allocation failed");
+        gWatchdogProcIterate = nullptr;
+        disableUnsupportedWatchdog("deferred bootstrap allocation failed");
         return;
     }
 
-    gWatchdogExecListener =
-        kauth_listen_scope(KAUTH_SCOPE_FILEOP, watchdogExecCallback, nullptr);
-    if (!gWatchdogExecListener) {
-        (void)thread_call_free(gWatchdogCall);
-        gWatchdogCall = nullptr;
-        gWatchdogProcTask = nullptr;
-        gWatchdogTaskFootprint = nullptr;
-        gWatchdogProcessSignal = nullptr;
-        disableUnsupportedWatchdog("exec tracking listener registration failed");
-        return;
-    }
-
-    __atomic_store_n(&gWatchdogState, kWatchdogStateWaitingForProcess,
-        __ATOMIC_RELAXED);
-    __atomic_store_n(&gWatchdogEnabled, true, __ATOMIC_RELEASE);
+    uint64_t grace = 0;
+    clock_interval_to_absolutetime_interval(kWatchdogStartupGraceSeconds,
+                                            1000000000U, &grace);
+    thread_call_enter_delayed(gWatchdogBootstrapCall,
+        mach_absolute_time() + grace);
     DBGLOG(MODULE_SHORT,
-        "kernel watchdog enabled: threshold=%llu KiB interval=%u s confirmations=%u",
-        kWatchdogThresholdBytes >> 10, kWatchdogIntervalSeconds,
-        kWatchdogConfirmations);
+        "watchdog bootstrap deferred by %u seconds until after Bluetooth kext load",
+        kWatchdogStartupGraceSeconds);
     requestPublish();
-
-    uint64_t interval = 0;
-    clock_interval_to_absolutetime_interval(kWatchdogIntervalSeconds,
-                                            1000000000U, &interval);
-    thread_call_enter_delayed(gWatchdogCall, mach_absolute_time() + interval);
 }
 
 static void updatePageCounters() {
@@ -670,8 +755,17 @@ static void findEarlyAPFSVerify() {
 static void installAPFSVerifyHook(KernelPatcher &patcher, size_t index,
                                   mach_vm_address_t address, size_t size);
 
-static void patcherLoaded(void *, KernelPatcher &patcher) {
+static void bluetoothFamilyLoaded(void *, KernelPatcher &patcher,
+                                  size_t index, mach_vm_address_t, size_t) {
+    if (index != gBluetoothFamilyInfo.loadIndex)
+        return;
     initializeKernelWatchdog(patcher);
+}
+
+static void patcherLoaded(void *, KernelPatcher &patcher) {
+    // Watchdog activation is intentionally absent here. It is attached to the
+    // later IOBluetoothFamily load callback so APFS hook setup never waits for
+    // private process-symbol resolution, KAUTH registration, or worker setup.
 
     // The Boot KC symbol table can be jettisoned shortly after this callback.
     findEarlyAPFSVerify();
@@ -858,8 +952,13 @@ void apfsVerifyFixupStart() {
         return;
     }
 
+    __atomic_store_n(&gWatchdogState, kWatchdogStateDeferred, __ATOMIC_RELAXED);
     lilu.onPatcherLoadForce(patcherLoaded);
     lilu.onKextLoadForce(&gAPFSInfo, 1, apfsLoaded);
+    if (lilu.onKextLoad(&gBluetoothFamilyInfo, 1, bluetoothFamilyLoaded) !=
+        LiluAPI::Error::NoError) {
+        disableUnsupportedWatchdog("could not register the deferred Bluetooth kext callback");
+    }
     requestPublish();
 }
 

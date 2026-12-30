@@ -6,11 +6,7 @@
 
 **kext 内 bluetoothd watchdog**
 
-移除 `Helper/`、`LaunchDaemons/` 和安装脚本，不再要求用户注册 root 守护进程。kext 通过 `KAUTH_FILEOP_EXEC` 跟踪 `bluetoothd`；exec 回调只比较 XNU 已解析的路径并通过无锁 CAS 记录 PID/generation。进程查找、task 引用、页脚读取、IORegistry 查询和信号全部在每 30 分钟运行的 watchdog 线程执行。连续两次、间隔 30 分钟超过 50 MiB 且 IORegistry 中没有活动 `IOBluetoothDevice` 时，向已跟踪进程发送 `SIGKILL`，由 launchd 现有 `KeepAlive` 机制重新拉起。内部 incoming-serial 伪设备按完整特征过滤；符号缺失、符号地址异常、页脚异常、属性形态变化或 IORegistry 遍历不完整都会 fail-closed，不发送信号。新增 `WatchdogState`、连接状态、设备计数、页脚和重启次数诊断及主机策略测试；不稳定接口的兼容与移植流程记录在 `docs/UNSTABLE_ABI_COMPATIBILITY.md`。
-
-**修复初版 1.0.2 的启动卡进度条**
-
-初版 1.0.2 在 `KAUTH_FILEOP_EXEC` 命中 `bluetoothd` 后，立即在 exec 上下文取得 process/task 引用并调度发布线程，导致 `bluetoothd` 卡在进入主程序之前，系统登录进度停在 `loginwindow Boot`。修正后的 1.0.2 将上述操作全部移到 watchdog 线程，watchdog 保持启用。
+将 Watchdog 初始化从 Lilu 早期 `patcherLoaded` 回调移出。`IOBluetoothFamily` 加载回调只解析所需私有符号并分配一个低优先级延迟 bootstrap call；经过 120 秒启动宽限期后，bootstrap worker 才注册 KAUTH 并分配周期 Watchdog worker，因此这些激活操作不再发生在 APFS Hook 早期初始化路径中。随后 worker 使用一次 `proc_iterate` 扫描，发现 KAUTH 注册前已经运行的 `bluetoothd`；只有 token 仍为空时才写入初始 token，不覆盖并发到达的更新 EXEC 事件。之后每 5 分钟采样，仍要求连续两次超过 50 MiB，并保留原有蓝牙连接 fail-closed 守卫。任何 Watchdog 专属初始化失败都只禁用 Watchdog，不影响 APFS Hook。
 
 ## [1.0.1] - 2026-12-28
 

@@ -277,18 +277,25 @@ manual restart is only safe while Bluetooth is idle.
 
 ### Fix: in-kext watchdog
 
-There is no LaunchDaemon and no installation step. The kext tracks the
-`bluetoothd` process through a `KAUTH_FILEOP_EXEC` listener. The exec-context
-callback uses only the path supplied by XNU, performs no allocation or I/O,
-and atomically records the PID/generation token. Process lookup and task
-reference acquisition happen later on the watchdog thread, never inside
-`exec`. Every 30 minutes the watchdog reads the task's physical footprint
-through dynamically resolved XNU symbols. When **all** of these hold, it sends
+There is no LaunchDaemon and no installation step. Watchdog activation is
+not performed from Lilu's early `patcherLoaded` callback. The
+`IOBluetoothFamily` kext-load callback resolves private symbols and allocates
+only one low-priority delayed bootstrap call. After a 120-second grace period,
+that bootstrap worker registers KAUTH and allocates the recurring worker; APFS
+hook setup does not wait for either operation. The kext tracks `bluetoothd`
+through a `KAUTH_FILEOP_EXEC` listener. The exec-context callback uses only the
+path supplied by XNU, performs no allocation or I/O, and atomically records
+the PID/generation token. Process lookup and task reference acquisition happen
+later on the watchdog thread, never inside `exec`. After registering the
+listener, the worker scans existing processes once so a daemon launched before
+registration is not silently missed. It samples immediately after that scan,
+then reads the task's physical footprint every 5 minutes through dynamically
+resolved XNU symbols. When **all** of these hold, it sends
 `SIGKILL` to the tracked process and launchd restarts `com.apple.bluetoothd`
 through its existing `KeepAlive` job:
 
 - physical footprint (not RSS) is strictly greater than 50 MiB
-  (`51200` KiB), confirmed by two consecutive samples 30 minutes apart;
+  (`51200` KiB), confirmed by two consecutive samples 5 minutes apart;
 - IORegistry enumeration is complete and contains no active
   `IOBluetoothDevice` node;
 - the only ignored node is the exact internal incoming-serial pseudo-device
@@ -308,14 +315,19 @@ new-macOS porting checklist are in the
 [Unstable ABI compatibility guide](docs/UNSTABLE_ABI_COMPATIBILITY.md)
 (Chinese).
 
-`proc_task`, `get_task_phys_footprint`, and `psignal` are private XNU
-symbols, so the kext resolves them at runtime rather than linking them
-statically. The watchdog is enabled only on the declared Darwin 23–25 range
-and only when all three symbols resolve to plausible kernel addresses.
-Allocation failures, a missing symbol, an invalid symbol address, an
-out-of-range footprint value, a failed task reference, or an incomplete
-IORegistry walk disable or block only the watchdog; the APFS/page workaround
-continues normally and no weak fallback path sends a signal.
+`proc_task`, `get_task_phys_footprint`, `psignal`, and `proc_iterate` are
+private XNU symbols, so the kext resolves them in the Bluetooth kext-load
+callback rather than linking them statically. `proc_iterate` discovers a
+`bluetoothd` that was already running when KAUTH registration completed; its
+bootstrap token is installed only into an empty slot and cannot overwrite a
+concurrent EXEC event. The watchdog is enabled only on the declared Darwin
+23–25 range and only when all four symbols resolve to plausible kernel
+addresses.
+If the Bluetooth kext callback never arrives, the watchdog remains deferred.
+Bootstrap/worker allocation failure, a missing symbol, an invalid symbol
+address, an out-of-range footprint value, a failed task reference, or an
+incomplete IORegistry walk disables or blocks only the watchdog; the APFS/page
+workaround continues normally and no weak fallback path sends a signal.
 
 Inspect the watchdog without reading kernel logs:
 
@@ -326,7 +338,9 @@ ioreg -l -w0 | grep -E 'BlueToolFixupAPFSVerifyWatchdog|BlueToolFixupAPFSVerifyW
 `WatchdogEnabled = 1` and `WatchdogState = 2` mean normal monitoring is
 active; use `WatchdogConnectionState` for the current connection-guard
 result. `WatchdogState = 7` means private symbols or another required
-facility were unavailable and the watchdog safely disabled itself.
+facility were unavailable and the watchdog safely disabled itself; `8` means
+watchdog activation is deferred (waiting for the Bluetooth callback or its
+startup grace period).
 
 ### Verification
 

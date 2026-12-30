@@ -6,11 +6,7 @@
 
 **In-kext bluetoothd watchdog**
 
-Removed `Helper/`, `LaunchDaemons/`, and the installation script; no root userland daemon registration is required. The kext tracks `bluetoothd` through a `KAUTH_FILEOP_EXEC` listener. The exec callback only compares the path already resolved by XNU and records a PID/generation token with a lock-free CAS. Process lookup, task references, footprint reads, IORegistry queries, and signalling all run on the watchdog thread every 30 minutes. The watchdog sends `SIGKILL` after two consecutive samples above 50 MiB while IORegistry contains no active `IOBluetoothDevice`; launchd restarts the job through its existing `KeepAlive` policy. The internal incoming-serial pseudo-device is filtered only on its complete known signature. Missing or invalid symbols, abnormal footprint values, unfamiliar property shapes, and incomplete IORegistry walks fail closed without signalling. Added watchdog state, connection, device, footprint, and restart diagnostics plus host policy tests; the compatibility and porting process for unstable interfaces is documented in `docs/UNSTABLE_ABI_COMPATIBILITY.md`.
-
-**Fix the initial 1.0.2 boot-progress hang**
-
-The initial 1.0.2 `KAUTH_FILEOP_EXEC` callback acquired process/task references and scheduled diagnostics from the exec context after matching `bluetoothd`. That left `bluetoothd` stuck before its main program while login progress remained at `loginwindow Boot`. The corrected 1.0.2 moves all of those operations to the watchdog thread and keeps the watchdog enabled.
+Watchdog initialization has been removed from Lilu's early `patcherLoaded` callback. The `IOBluetoothFamily` kext-load callback resolves the required private symbols and allocates only one low-priority delayed bootstrap call; after a 120-second grace period, that worker registers KAUTH and allocates the recurring watchdog worker. These activation operations no longer run on the APFS hook setup path. After a 120-second startup grace period, the low-priority worker uses `proc_iterate` once to discover a `bluetoothd` that was already running before KAUTH registration; the initial token is installed only if no newer EXEC event has won the race. Subsequent footprint samples run every 5 minutes, with two consecutive samples still required above 50 MiB and the existing fail-closed Bluetooth connection guard unchanged. Any watchdog-specific initialization failure disables only the watchdog; APFS hooks are not gated by it.
 
 ## [1.0.1] - 2026-12-28
 

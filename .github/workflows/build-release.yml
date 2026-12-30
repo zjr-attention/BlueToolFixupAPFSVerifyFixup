@@ -41,9 +41,12 @@ jobs:
           echo "Current MARKETING_VERSION: $current; latest released version: ${latest_version:-<none>}"
           if [ -n "$latest_version" ]; then
             newer=$(printf '%s\n%s\n' "$latest_version" "$current" | sort -V | tail -1)
-            if [ "$current" = "$latest_version" ] || [ "$newer" != "$current" ]; then
-              echo "::error::Merged release PR must increase MARKETING_VERSION above $latest_version before merge."
+            if [ "$newer" != "$current" ]; then
+              echo "::error::Merged PR must not lower MARKETING_VERSION below $latest_version."
               exit 1
+            fi
+            if [ "$current" = "$latest_version" ]; then
+              echo "Version $current already exists; this run will replace the existing release assets."
             fi
           fi
           for changelog in CHANGELOG.md CHANGELOG.zh-CN.md; do

@@ -33,7 +33,7 @@
 | 蓝牙控制器 | Broadcom BCM20702A0，固件v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.2 |
 
 ## 工作原理
 
@@ -114,9 +114,10 @@ hook 状态和计数器通过线程调用发布到 IORegistry 根节点，而不
 
 合并发布 PR 前，需要将
 `BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` 中的
-`MARKETING_VERSION` 递增到高于最新 GitHub Release 的版本，并在
-`CHANGELOG.md`、`CHANGELOG.zh-CN.md` 中同时新增匹配的
-`## [X.Y.Z]` 章节。PR 合并后，GitHub Actions 流水线会校验版本和变更日志，
+`MARKETING_VERSION` 设置为待发布版本，并在 `CHANGELOG.md`、
+`CHANGELOG.zh-CN.md` 中同时新增匹配的 `## [X.Y.Z]` 章节。版本不得低于
+最新 GitHub Release；版本相等时会按同版本重建并替换现有 Release 资产。
+PR 合并后，GitHub Actions 流水线会校验版本和变更日志，
 运行测试，构建 Release 与 Debug 两套 x86_64 kext，将两个 ZIP 上传为
 workflow artifact，并发布对应的 GitHub Release。流水线不会创建或批准
 PR，也不会自行修改版本号。

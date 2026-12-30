@@ -34,7 +34,7 @@ would have checked before `BlueToolFixup` patched them in memory.**
 | Bluetooth controller | Broadcom BCM20702A0, firmware v16654 c8192 |
 | Lilu | 1.7.3 |
 | BlueToolFixup | 2.7.2 |
-| BlueToolFixupAPFSVerifyFixup | 1.0.1 |
+| BlueToolFixupAPFSVerifyFixup | 1.0.2 |
 
 ## How It Works
 
@@ -123,10 +123,12 @@ to select a subset (for example `CONFIGURATIONS=Release`), or the legacy
 
 ### Release Workflow
 
-Before merging a release PR, increase `MARKETING_VERSION` in
-`BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` above the latest
-GitHub Release and add matching `## [X.Y.Z]` sections to both
-`CHANGELOG.md` and `CHANGELOG.zh-CN.md`. After merge, the GitHub Actions
+Before merging a release PR, set `MARKETING_VERSION` in
+`BlueToolFixupAPFSVerifyFixup.xcodeproj/project.pbxproj` to the release
+version and add matching `## [X.Y.Z]` sections to both `CHANGELOG.md` and
+`CHANGELOG.zh-CN.md`. The version may not be lower than the latest GitHub
+Release; an equal version intentionally rebuilds and replaces that release's
+assets. After merge, the GitHub Actions
 workflow validates those inputs, runs the tests, builds Release and Debug
 x86_64 kexts, uploads both ZIPs as workflow artifacts, and publishes the
 corresponding GitHub Release. The workflow does not create or approve pull

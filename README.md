@@ -279,18 +279,20 @@ manual restart is only safe while Bluetooth is idle.
 
 There is no LaunchDaemon and no installation step. Watchdog activation is
 not performed from Lilu's early `patcherLoaded` callback. The
-`IOBluetoothFamily` kext-load callback resolves private symbols and allocates
-only one low-priority delayed bootstrap call. After a 120-second grace period,
-that bootstrap worker registers KAUTH and allocates the recurring worker; APFS
-hook setup does not wait for either operation. The kext tracks `bluetoothd`
-through a `KAUTH_FILEOP_EXEC` listener. The exec-context callback uses only the
-path supplied by XNU, performs no allocation or I/O, and atomically records
-the PID/generation token. Process lookup and task reference acquisition happen
-later on the watchdog thread, never inside `exec`. After registering the
-listener, the worker scans existing processes once so a daemon launched before
-registration is not silently missed. It samples immediately after that scan,
-then reads the task's physical footprint every 5 minutes through dynamically
-resolved XNU symbols. When **all** of these hold, it sends
+`IOBluetoothFamily` kext-load callback resolves private symbols and registers
+the `KAUTH_FILEOP_EXEC` listener immediately: that callback runs before
+`launchd` starts `bluetoothd` (24.6.0 boot log: `IOBluetoothFamily` start at
+17:59:11.562, `bluetoothd` at 17:59:13.35), so the first boot-time exec is
+observed without walking the process list. Only a low-priority delayed
+recurring worker is allocated there and its first poll runs asynchronously
+with no startup grace period: the first poll may simply see an empty token
+until `bluetoothd` execs, and the recurring 5-minute window covers startup
+anyway, while confirmation already requires two consecutive high samples.
+The exec-context callback uses only the path supplied by XNU, performs no
+allocation or I/O, and atomically records the PID/generation token. Process
+lookup and task reference acquisition happen later on the watchdog thread,
+never inside `exec`. The task's physical footprint is read every 5 minutes
+through dynamically resolved XNU symbols. When **all** of these hold, it sends
 `SIGKILL` to the tracked process and launchd restarts `com.apple.bluetoothd`
 through its existing `KeepAlive` job:
 
@@ -315,19 +317,22 @@ new-macOS porting checklist are in the
 [Unstable ABI compatibility guide](docs/UNSTABLE_ABI_COMPATIBILITY.md)
 (Chinese).
 
-`proc_task`, `get_task_phys_footprint`, `psignal`, and `proc_iterate` are
-private XNU symbols, so the kext resolves them in the Bluetooth kext-load
-callback rather than linking them statically. `proc_iterate` discovers a
-`bluetoothd` that was already running when KAUTH registration completed; its
-bootstrap token is installed only into an empty slot and cannot overwrite a
-concurrent EXEC event. The watchdog is enabled only on the declared Darwin
-23–25 range and only when all four symbols resolve to plausible kernel
-addresses.
+`proc_task`, `get_task_phys_footprint`, and `psignal` are private XNU
+symbols, so the kext resolves them in the Bluetooth kext-load callback
+rather than linking them statically. The watchdog does not depend on the
+static `proc_iterate` at all: it has no symbol-table entry, so it could only
+be reached by reverse-engineering the `_shutdown_sockets_on_interface`
+tail-call byte pattern, which breaks whenever the kernel is rebuilt. That
+initial scan has been removed. The watchdog is enabled only on the declared
+Darwin 23–25 range and only when all three addresses resolve to plausible
+kernel addresses.
 If the Bluetooth kext callback never arrives, the watchdog remains deferred.
-Bootstrap/worker allocation failure, a missing symbol, an invalid symbol
-address, an out-of-range footprint value, a failed task reference, or an
-incomplete IORegistry walk disables or blocks only the watchdog; the APFS/page
-workaround continues normally and no weak fallback path sends a signal.
+Listener registration failure, worker allocation failure, a missing
+symbol, an invalid symbol address, an out-of-range footprint value, a failed
+task reference, or an incomplete IORegistry walk disables or blocks only the
+watchdog; the APFS/page workaround continues normally and no weak fallback
+path sends a signal. If the kext is hot-loaded while `bluetoothd` is already
+running, the watchdog waits for the next exec event (`WatchdogState = 1`).
 
 Inspect the watchdog without reading kernel logs:
 
@@ -339,8 +344,8 @@ ioreg -l -w0 | grep -E 'BlueToolFixupAPFSVerifyWatchdog|BlueToolFixupAPFSVerifyW
 active; use `WatchdogConnectionState` for the current connection-guard
 result. `WatchdogState = 7` means private symbols or another required
 facility were unavailable and the watchdog safely disabled itself; `8` means
-watchdog activation is deferred (waiting for the Bluetooth callback or its
-startup grace period).
+watchdog activation is deferred (waiting for the `IOBluetoothFamily`
+kext-load callback).
 
 ### Verification
 

@@ -51,7 +51,6 @@ static void testRegistryClassification() {
 static void testConfirmationAndConnectionGuard() {
     WatchdogPolicy policy {};
     const WatchdogConfig config {};
-    assert(kWatchdogStartupGraceSeconds == 120);
     assert(kWatchdogIntervalSeconds == 300);
 
     assert(policy.observe(config, highObservation(7)) == WatchdogAction::None);
@@ -87,12 +86,11 @@ static void testConfirmationAndConnectionGuard() {
 }
 
 static void testExecTokenBootstrap() {
-    const uint64_t initial = initialWatchdogExecToken(4242);
-    assert(static_cast<uint32_t>(initial >> 32) == 1);
-    assert(static_cast<uint32_t>(initial) == 4242);
-    assert(initialWatchdogExecToken(0) == 0);
+    const uint64_t first = nextWatchdogExecToken(0, 4242);
+    assert(static_cast<uint32_t>(first >> 32) == 1);
+    assert(static_cast<uint32_t>(first) == 4242);
 
-    const uint64_t next = nextWatchdogExecToken(initial, 4343);
+    const uint64_t next = nextWatchdogExecToken(first, 4343);
     assert(static_cast<uint32_t>(next >> 32) == 2);
     assert(static_cast<uint32_t>(next) == 4343);
 

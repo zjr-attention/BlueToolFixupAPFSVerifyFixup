@@ -112,7 +112,7 @@ void     psignal(proc_t, int);
 
 `get_task_phys_footprint` 返回字节。插件要求连续两次采样：
 
-- 都严格大于 `51200 * 1024` 字节；
+- 都严格大于 `32768 * 1024` 字节（32 MiB）；
 - IORegistry 连接守卫均为“确定无连接”；
 - 进程 generation 没有变化。
 

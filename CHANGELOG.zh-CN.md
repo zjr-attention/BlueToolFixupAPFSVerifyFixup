@@ -6,7 +6,7 @@
 
 **kext 内 bluetoothd watchdog**
 
-将 Watchdog 初始化从 Lilu 早期 `patcherLoaded` 回调移出。`IOBluetoothFamily` 加载回调只解析所需私有符号并分配一个低优先级延迟 bootstrap call；经过 120 秒启动宽限期后，bootstrap worker 才注册 KAUTH 并分配周期 Watchdog worker，因此这些激活操作不再发生在 APFS Hook 早期初始化路径中。随后 worker 使用一次 `proc_iterate` 扫描，发现 KAUTH 注册前已经运行的 `bluetoothd`；只有 token 仍为空时才写入初始 token，不覆盖并发到达的更新 EXEC 事件。之后每 5 分钟采样，仍要求连续两次超过 50 MiB，并保留原有蓝牙连接 fail-closed 守卫。任何 Watchdog 专属初始化失败都只禁用 Watchdog，不影响 APFS Hook。
+将 Watchdog 初始化从 Lilu 早期 `patcherLoaded` 回调移出。`IOBluetoothFamily` 加载回调解析所需私有符号（`proc_task`、`get_task_phys_footprint`、`psignal`），立即注册 `KAUTH_FILEOP_EXEC` 监听器，并启动低优先级周期 worker。没有启动宽限期：首个采样在回调之后异步执行，之后每 5 分钟采样，仍要求连续两次超过 50 MiB，并保留原有蓝牙连接 fail-closed 守卫。任何 Watchdog 专属初始化失败都只禁用 Watchdog，不影响 APFS Hook。
 
 ## [1.0.1] - 2026-12-28
 

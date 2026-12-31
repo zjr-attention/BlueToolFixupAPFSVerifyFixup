@@ -6,7 +6,7 @@
 
 **In-kext bluetoothd watchdog**
 
-Watchdog initialization has been removed from Lilu's early `patcherLoaded` callback. The `IOBluetoothFamily` kext-load callback resolves the required private symbols and allocates only one low-priority delayed bootstrap call; after a 120-second grace period, that worker registers KAUTH and allocates the recurring watchdog worker. These activation operations no longer run on the APFS hook setup path. After a 120-second startup grace period, the low-priority worker uses `proc_iterate` once to discover a `bluetoothd` that was already running before KAUTH registration; the initial token is installed only if no newer EXEC event has won the race. Subsequent footprint samples run every 5 minutes, with two consecutive samples still required above 50 MiB and the existing fail-closed Bluetooth connection guard unchanged. Any watchdog-specific initialization failure disables only the watchdog; APFS hooks are not gated by it.
+Watchdog initialization has been removed from Lilu's early `patcherLoaded` callback. The `IOBluetoothFamily` kext-load callback resolves the required private symbols (`proc_task`, `get_task_phys_footprint`, `psignal`), registers the `KAUTH_FILEOP_EXEC` listener immediately, and starts a low-priority recurring worker. There is no startup grace period: the first poll runs asynchronously right after the callback, and footprint samples then run every 5 minutes with two consecutive samples required above 50 MiB and the existing fail-closed Bluetooth connection guard unchanged. Any watchdog-specific initialization failure disables only the watchdog; APFS hooks are not gated by it.
 
 ## [1.0.1] - 2026-12-28
 

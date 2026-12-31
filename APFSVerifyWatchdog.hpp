@@ -8,21 +8,16 @@ namespace APFSVerify {
 // signal the already-tracked bluetoothd process. It never spawns a process:
 // launchd restarts bluetoothd after SIGKILL.
 constexpr uint64_t kWatchdogThresholdBytes = 51200ULL * 1024ULL;
-constexpr uint32_t kWatchdogStartupGraceSeconds = 120;
 constexpr uint32_t kWatchdogIntervalSeconds = 5 * 60;
 constexpr uint32_t kWatchdogConfirmations = 2;
 
 // A newly observed bluetoothd exec gets a fresh non-zero generation. The
-// initial-process scan uses generation 1 only when no exec event won the race.
+// first exec event after boot starts at generation 1.
 constexpr uint64_t nextWatchdogExecToken(uint64_t previous, uint32_t pid) {
     uint32_t generation = static_cast<uint32_t>(previous >> 32);
     if (++generation == 0)
         generation = 1;
     return (static_cast<uint64_t>(generation) << 32) | pid;
-}
-
-constexpr uint64_t initialWatchdogExecToken(uint32_t pid) {
-    return pid ? (1ULL << 32) | pid : 0;
 }
 
 enum class WatchdogConnectionState : uint8_t {

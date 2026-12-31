@@ -26,8 +26,10 @@ assert "-apfsverifybeta" in text, "beta boot-arg parity with BlueToolFixup -btlf
 assert "APFSVerifyWatchdog.hpp" in text, "kernel watchdog policy must stay wired into the kext"
 assert "kauth_listen_scope" in text, "bluetoothd must be tracked without a userland helper"
 assert all(f'"{symbol}"' in text for symbol in
-           ("_proc_task", "_get_task_phys_footprint", "_psignal", "_proc_iterate")), \
+           ("_proc_task", "_get_task_phys_footprint", "_psignal")), \
     "private watchdog symbols must be resolved dynamically"
+assert "proc_iterate" not in text and "shutdown_sockets_on_interface" not in text, \
+    "static proc_iterate must not be located through fragile code-pattern scanning"
 assert '"com.apple.iokit.IOBluetoothFamily"' in text, \
     "watchdog activation must be deferred until the Bluetooth family kext loads"
 patcher_start = text.index("static void patcherLoaded")
@@ -35,20 +37,17 @@ patcher_end = text.index("\n}", patcher_start) + 2
 patcher_callback = text[patcher_start:patcher_end]
 assert "initializeKernelWatchdog" not in patcher_callback, \
     "early patcher callback must not initialize the watchdog"
-assert "bluetoothFamilyLoaded" in text and "captureExistingBluetoothD" in text, \
-    "deferred startup must register late and discover an already-running daemon"
+assert "bluetoothFamilyLoaded" in text and "initializeKernelWatchdog" in text, \
+    "the Bluetooth family kext-load callback must initialize the watchdog"
 assert "kWatchdogStateDeferred = 8" in text, \
     "watchdog diagnostics must distinguish deferred activation from failure"
 init_start = text.index("static void initializeKernelWatchdog")
 init_end = text.index("\nstatic void updatePageCounters", init_start)
 init_body = text[init_start:init_end]
-assert "kauth_listen_scope" not in init_body and "gWatchdogCall = thread_call_allocate" not in init_body, \
-    "early Bluetooth kext callback must not register KAUTH or allocate the recurring worker"
-bootstrap_start = text.index("static void watchdogBootstrap")
-bootstrap_end = text.index("\nstatic void initializeKernelWatchdog", bootstrap_start)
-bootstrap_body = text[bootstrap_start:bootstrap_end]
-assert "kauth_listen_scope" in bootstrap_body and "thread_call_enter(gWatchdogCall)" in bootstrap_body, \
-    "deferred bootstrap must register KAUTH and activate the worker after the grace period"
+assert "kauth_listen_scope" in init_body and "thread_call_enter(gWatchdogCall)" in init_body, \
+    "the Bluetooth kext callback must register the exec listener and start the worker without a grace period"
+assert "kWatchdogStartupGraceSeconds" not in text and "watchdogBootstrap" not in text, \
+    "the watchdog must not delay its first poll; the 5-minute window already covers startup"
 assert "OSDynamicCast(OSNumber" in text and '"ConnectionHandle"' in text, \
     "kernel watchdog must enumerate active IOBluetoothDevice nodes"
 assert "SIGKILL" in text, "launchd must own bluetoothd respawn after the watchdog signal"

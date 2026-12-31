@@ -1,12 +1,12 @@
 # 更新日志
 
-## [1.0.2] - 2026-12-30
+## [1.0.2] - 2026-12-31
 
 ### 更新内容
 
 **kext 内 bluetoothd watchdog**
 
-将 Watchdog 初始化从 Lilu 早期 `patcherLoaded` 回调移出。`IOBluetoothFamily` 加载回调解析所需私有符号（`proc_task`、`get_task_phys_footprint`、`psignal`），立即注册 `KAUTH_FILEOP_EXEC` 监听器，并启动低优先级周期 worker。没有启动宽限期：首个采样在回调之后异步执行，之后每 5 分钟采样，仍要求连续两次超过 50 MiB，并保留原有蓝牙连接 fail-closed 守卫。任何 Watchdog 专属初始化失败都只禁用 Watchdog，不影响 APFS Hook。
+将 Watchdog 初始化从 Lilu 早期 `patcherLoaded` 回调移出。`IOBluetoothFamily` 加载回调解析所需私有符号（`proc_task`、`get_task_phys_footprint`、`psignal`），立即注册 `KAUTH_FILEOP_EXEC` 监听器，并启动低优先级周期 worker。没有启动宽限期：首个采样在回调之后异步执行，之后每 5 分钟采样，仍要求连续两次超过 32 MiB（`32768` KiB），并保留原有蓝牙连接 fail-closed 守卫。任何 Watchdog 专属初始化失败都只禁用 Watchdog，不影响 APFS Hook。
 
 ## [1.0.1] - 2026-12-28
 

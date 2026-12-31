@@ -7,7 +7,7 @@ namespace APFSVerify {
 // The watchdog uses private XNU symbols only to observe the footprint and
 // signal the already-tracked bluetoothd process. It never spawns a process:
 // launchd restarts bluetoothd after SIGKILL.
-constexpr uint64_t kWatchdogThresholdBytes = 51200ULL * 1024ULL;
+constexpr uint64_t kWatchdogThresholdBytes = 32768ULL * 1024ULL;
 constexpr uint32_t kWatchdogIntervalSeconds = 5 * 60;
 constexpr uint32_t kWatchdogConfirmations = 2;
 
